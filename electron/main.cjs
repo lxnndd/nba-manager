@@ -3,6 +3,21 @@
 // ① 先记住原始工作目录；② 在加载 electron 前立刻把工作目录切到 exe 所在目录规避；
 // ③ 系统组件创建该目录的时机早于本脚本（且 portable 壳自身也会在壳进程 cwd 造一份），
 //    故启动后每 3 秒循环删除残留，退出时再兜底一次。
+// ⚠️ 沙箱问题（2026-09-26 本机实测，改动启动逻辑前务必先读这段）：
+// 本机（Windows 11 家庭版 Build 26200）上 **Chromium 沙箱初始化失败** → Electron 在**加载本文件之前**
+//   就以 0x80000003（= -2147483645）退出：双击毫无反应、无窗口、无 stderr、事件日志无记录，
+//   只有"以管理员身份运行"才能打开（管理员令牌下沙箱能初始化成功）。
+// 证据链（同一个 exe，每项各观察 8 秒）：
+//   · 不带开关 / 只带 --user-data-dir                → ❌ 0x80000003（**证明与 userData 无关**）
+//   · 命令行 --no-sandbox / 环境变量 ELECTRON_DISABLE_SANDBOX=1 → ✅ 1~2 秒出窗口（5 进程 + 窗口）
+//   · 在本文件里 `process.env.ELECTRON_DISABLE_SANDBOX='1'`     → ❌ 仍然崩
+//   · 在本文件最前面写日志文件                       → **日志文件根本没生成**，证明崩溃早于本文件执行
+// ⇒ **禁用沙箱必须在"启动进程的那一层"完成**，写在本文件里一定太晚（沙箱框架已初始化）。
+//   本项目的落点：`build/portable.nsi`（portable 壳在 ExecWait 之前设 ELECTRON_DISABLE_SANDBOX=1，
+//   并给内部 exe 追加 --no-sandbox 参数）—— 见 PROJECT_LOG §10.34。
+// 下面两行 appendSwitch 历史上被误认为"已经关掉沙箱"（v1.0.1），实测**单独不足以**关掉它，
+// 保留仅为兼容"命令行已带 --no-sandbox"的启动方式，不要再把它们当作修复手段。
+
 const _origCwd = (() => { try { return process.cwd(); } catch { return null; } })();
 try { process.chdir(require('path').dirname(process.execPath)); } catch { /* 切不动就算了 */ }
 const _cleanupSystemDriveDirs = () => {
@@ -27,14 +42,15 @@ const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
-// ---------- v1.0.1：Chromium 沙箱兼容兜底（修"双击打不开 / 黑屏窗口"）----------
-// 实测（同一台机器、同一个 user-data-dir 做 A/B 对照）：
-//   · 保留沙箱 → Electron 启动阶段即崩溃（退出码 0x80000003），表现为"双击没反应"或一个黑屏窗口；
-//   · 关掉沙箱 → 1~2 秒内正常出窗口。
-//   原因通常是安全策略 / 驱动 hook / 受限父进程让 Chromium 沙箱初始化失败（换台机器就正常，
-//   这也是"弟弟能玩、本机不行"的典型成因）。
-// 取舍：本项目是**纯离线单机游戏**（不加载远程内容、不执行外部脚本），关掉渲染器沙箱的收益
-//   远大于风险。若想恢复，注释掉下面两行即可。
+// ---------- 渲染器沙箱开关（⚠️ 历史遗留；真正生效的落点在打包壳，不要以为写在这里就够了）----------
+// v1.0.1 起这里有两行 appendSwitch，当时的注释**误以为**这样就已经关掉沙箱。2026-09-26 实测推翻：
+//   · 保留沙箱 → 启动阶段崩溃 0x80000003（"双击没反应"）；
+//   · 关掉沙箱 → 1~2 秒出窗口 —— 但真正能关掉它的是命令行 `--no-sandbox` 或环境变量
+//     `ELECTRON_DISABLE_SANDBOX=1`（二者都在**进程创建时**生效），**不是**下面这两行
+//     （它们执行时沙箱框架已初始化，单独使用实测仍然崩，见文件头部的证据链）。
+// 本项目的实际落点：`tools/patch-portable-nsi.mjs` → 改写 electron-builder 的 `portable.nsi`，
+//   由 portable 壳设 ELECTRON_DISABLE_SANDBOX=1 并给内部 exe 追加 --no-sandbox（PROJECT_LOG §10.34）。
+// 保留下面两行：对"外部已带 --no-sandbox"的启动方式无副作用，并顺带关掉 GPU 沙箱。
 app.commandLine.appendSwitch('no-sandbox');
 app.commandLine.appendSwitch('disable-gpu-sandbox');
 

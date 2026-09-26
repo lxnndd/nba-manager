@@ -17,7 +17,8 @@ const REPO = 'lxnndd/nba-manager';
 const BRANCH = 'main';
 const ROOT = path.resolve(import.meta.dirname, '..');
 const DRY = process.argv.includes('--dry');
-const G = 'git -c core.quotepath=false';
+// safe.directory=*：该目录所有者曾变成 BUILTIN\Users，git 会以 "dubious ownership" 拒绝操作
+const G = 'git -c core.quotepath=false -c safe.directory=*';
 const sh = (cmd) => execSync(cmd, { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 28 }).trim();
 const shBuf = (cmd) => execSync(cmd, { cwd: ROOT, maxBuffer: 1 << 28 });
 const token = execSync('gh auth token', { encoding: 'utf8' }).trim();

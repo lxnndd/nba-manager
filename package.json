@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "dist": "npm run build && electron-builder --win portable && node tools/prune-old-releases.mjs",
+    "dist": "node tools/patch-portable-nsi.mjs && npm run build && electron-builder --win portable && node tools/prune-old-releases.mjs",
     "dist:dir": "npm run build && electron-builder --win dir",
     "prune": "node tools/prune-old-releases.mjs"
   },
