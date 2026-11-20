@@ -40,7 +40,10 @@ export function FreeMarketView({ api }: { api: GameApi }) {
   );
   const posCount = useMemo(() => {
     const c: Record<string, number> = { ALL: l.freeAgents.length, PG: 0, SG: 0, SF: 0, PF: 0, C: 0 };
-    for (const p of l.freeAgents) c[p.pos] = (c[p.pos] ?? 0) + 1;
+    for (const p of l.freeAgents) {
+      c[p.pos] = (c[p.pos] ?? 0) + 1;
+      if (p.secPos && p.secPos !== p.pos) c[p.secPos] = (c[p.secPos] ?? 0) + 1;
+    }
     return c;
   }, [l.freeAgents, l.freeAgents.length]);
 
@@ -172,7 +175,7 @@ export function FreeMarketView({ api }: { api: GameApi }) {
           </div>
         )}
       </div>
-      {view && <PlayerModal player={view} team={me} onClose={() => setView(null)} />}
+      {view && <PlayerModal player={view} team={null} roleLabel="自由球员" onClose={() => setView(null)} />}
     </div>
   );
 }

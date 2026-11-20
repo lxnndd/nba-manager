@@ -3,7 +3,7 @@
 //   · 背景换成 50 张真实 NBA 官方比赛照片，**1 秒轮换**（双层交叉淡入 + 提前预加载）
 //   · 新增「新手先看规则 / 老手直接开始」分流页：全部规则集中在这里，各界面不再散落说明文字
 //   · 移除导入存档（用户要求：不需要存档导入导出功能）
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { GameApi } from './useGame';
 import { TEAMS } from '../engine/data';
 import { createRealLeague, TEAM_STYLES, COACH_STYLES, applyTeamStyle, applyCoachStyle, type StyleOption } from '../engine/gen';
@@ -61,7 +61,7 @@ const RULES: { icon: string; title: string; items: string[] }[] = [
     icon: '🩹', title: '伤病与数据',
     items: [
       '受伤球员自动缺席，由同位置替补顶上；出场场次递减归零后复出；每个休赛期统一康复。',
-      '数据榜分常规赛 / 季后赛，显示全部上榜球员；场均数据需要最少出场场次（常规赛 8 场）。',
+      '数据榜分常规赛 / 季后赛，实时显示全部上榜球员数据。',
       '季后赛数据独立统计，新赛季开始后归零重新记录。',
     ],
   },
@@ -81,6 +81,8 @@ export function TitleScreen({ api }: { api: GameApi }) {
   const [busy, setBusy] = useState(false);
   const [armNew, setArmNew] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const armTimerRef = useRef<number | null>(null);
+  useEffect(() => () => { if (armTimerRef.current) window.clearTimeout(armTimerRef.current); }, []);
 
   // 背景轮播：与游戏内共用同一套照片（5 秒一张，双层交叉淡入 + 预加载）
   const { srcs, active } = useBackdropRotation();
@@ -121,9 +123,11 @@ export function TitleScreen({ api }: { api: GameApi }) {
   const doNew = () => {
     if (api.hasSave && !armNew) {
       setArmNew(true);
-      window.setTimeout(() => setArmNew(false), 2500);
+      if (armTimerRef.current) window.clearTimeout(armTimerRef.current);
+      armTimerRef.current = window.setTimeout(() => setArmNew(false), 2500);
       return;
     }
+    if (armTimerRef.current) window.clearTimeout(armTimerRef.current);
     setArmNew(false);
     setStage('guide'); // v2.7.0：先进"新手看规则 / 老手直接开始"分流页
   };

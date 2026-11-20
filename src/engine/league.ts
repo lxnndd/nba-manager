@@ -34,7 +34,8 @@ export function simDay(l: LeagueState): DayReport | null {
     l.day = day;
     return { day, games: [] };
   }
-  const rng = mulberry32(l.seed + day * 7919);
+  const seasonSalt = (l.season - 1) * 100003;
+  const rng = mulberry32(l.seed + seasonSalt + day * 7919);
   const games: GameResult[] = [];
   let userGame: GameResult | undefined;
   // v1.2 球队气质（攻防系数）：粉丝相对联赛均值定主场加成
@@ -45,7 +46,7 @@ export function simDay(l: LeagueState): DayReport | null {
     const home = l.teams[ref.homeId];
     // v0.3.7：伤病判定用独立 rng 流（不扰动比赛主随机序）
     const { result, injuries } = simulateGame(
-      away, home, rng, true, l.seed * 31 + day * 97 + gi * 13,
+      away, home, rng, true, l.seed * 31 + seasonSalt + day * 97 + gi * 13,
       { away: teamEffMods(away, false, false, avgFans), home: teamEffMods(home, true, false, avgFans), poff: false }
     );
     result.day = day;
@@ -84,7 +85,7 @@ export function simDay(l: LeagueState): DayReport | null {
   // v2.3 AI 也会主动向你报价（每 9 天一次机会，最多 3 份待处理）。
   // 用独立 rng 流：不消耗比赛主随机序，冻结基线不受影响。
   if (day % 9 === 0 && day <= TRADE_DEADLINE_DAY && l.playoffRounds.length === 0 && l.day < l.totalDays) {
-    tryAITradeOfferToUser(l, mulberry32(l.seed * 1301 + day * 17 + 5));
+    tryAITradeOfferToUser(l, mulberry32(l.seed * 1301 + seasonSalt + day * 17 + 5));
   }
   return { day, games, userGame };
 }
@@ -284,13 +285,18 @@ export function simPlayoffGame(l: LeagueState, roundIdx: number, seriesIdx: numb
   const rng = mulberry32(l.seed * 101 + l.season * 10007 + roundIdx * 977 + seriesIdx * 131 + series.games.length);
   // 季后赛不累计常规统计（否则球员 gp 会超 82）；总决赛 FMVP 依据另由 finalsAccum 单独累计
   const injSeed = l.seed * 37 + l.season * 991 + roundIdx * 71 + seriesIdx * 17 + series.games.length;
+  // NBA 7 场 4 胜 2-2-1-1-1 主客场交替：G1/G2/G5/G7 高种子主场，G3/G4/G6 低种子主场
+  const gIdx = series.games.length;
+  const highIsHome = gIdx === 0 || gIdx === 1 || gIdx === 4 || gIdx === 6;
+  const gameHomeId = highIsHome ? series.homeId : series.awayId;
+  const gameAwayId = highIsHome ? series.awayId : series.homeId;
   // v1.2 季后赛气质系数：化学反应权重提升（化学反应 → 季后赛表现）
   const avgFans = l.teams.reduce((a, t) => a + t.fans, 0) / Math.max(1, l.teams.length);
   const { result, injuries } = simulateGame(
-    l.teams[series.awayId], l.teams[series.homeId], rng, 'playoff', injSeed,
+    l.teams[gameAwayId], l.teams[gameHomeId], rng, 'playoff', injSeed,
     {
-      away: teamEffMods(l.teams[series.awayId], false, true, avgFans),
-      home: teamEffMods(l.teams[series.homeId], true, true, avgFans),
+      away: teamEffMods(l.teams[gameAwayId], false, true, avgFans),
+      home: teamEffMods(l.teams[gameHomeId], true, true, avgFans),
       poff: true,
     }
   );
@@ -301,8 +307,7 @@ export function simPlayoffGame(l: LeagueState, roundIdx: number, seriesIdx: numb
       }
     }
   }
-  // 赢家按结果判定（v0.1 无主场优势加成，主客仅影响显示）
-  const winnerId = result.homeScore > result.awayScore ? series.homeId : series.awayId;
+  const winnerId = result.homeScore > result.awayScore ? gameHomeId : gameAwayId;
   if (winnerId === series.homeId) series.homeWins++;
   else series.awayWins++;
   // 总决赛：把每场双方全量战报累计进 finalsAccum（FMVP 依据），与用户场次保留策略无关
@@ -311,8 +316,8 @@ export function simPlayoffGame(l: LeagueState, roundIdx: number, seriesIdx: numb
       if (!box) return;
       for (const b of box) l.finalsAccum.push({ ...b, tid } as FinalsLine);
     };
-    acc(series.awayId, result.awayBox);
-    acc(series.homeId, result.homeBox);
+    acc(gameAwayId, result.awayBox);
+    acc(gameHomeId, result.homeBox);
   }
   const involvesUser = series.awayId === l.userTeamId || series.homeId === l.userTeamId;
   if (involvesUser) {
@@ -570,6 +575,7 @@ export function migrateSave(l: LeagueState): void {
         l.freeAgents.push(fa);
       }
     }
+    l.playerSeq = Math.max(l.playerSeq ?? 1, maxId + 1);
   }
   l.awards = l.awards ?? null;
   if (l.awards && !l.awards.allDefense) l.awards.allDefense = [[], []]; // v2.0 一防二防字段
@@ -734,8 +740,9 @@ export function pickValue(l: LeagueState, pick: DraftPick): number {
 // ---------- v2.3.0 乐透抽签（参照 NBA 2023 版劳资协议规则）----------
 // 14 支未进季后赛的球队按概率抽前 4 顺位；其余乐透队 5-14 顺位按战绩逆序；
 // 进了季后赛的 16 队 15-30 顺位也按战绩逆序。
-// 状元概率：最差 3 队各 14%，其后依次 12.5 / 10.5 / 9.5 / 8.6 / 7.5 / 6.4 / 5.5 / 4.5 / 3.2 / 2.4 / 1.8%。
-export const LOTTERY_ODDS = [0.14, 0.14, 0.14, 0.125, 0.105, 0.095, 0.086, 0.075, 0.064, 0.055, 0.045, 0.032, 0.024, 0.018];
+// 状元概率（官方 2019+ 乐透规则，14 队之和严格等于 1.000）：
+// 最差 3 队各 14%，其后依次 12.5 / 10.5 / 9.0 / 7.5 / 6.0 / 4.5 / 3.0 / 2.0 / 1.5 / 1.0 / 0.5%。
+export const LOTTERY_ODDS = [0.14, 0.14, 0.14, 0.125, 0.105, 0.09, 0.075, 0.06, 0.045, 0.03, 0.02, 0.015, 0.01, 0.005];
 
 // 返回 30 队的选秀顺位序列 + 每队的状元概率（供 UI 可视化展示）
 export function lotteryDraw(l: LeagueState, rng: Rng): { order: number[]; odds: number[]; lotteryIds: number[] } {
@@ -783,13 +790,25 @@ export function rookieScaleSalary(pickNo: number): number {
   return Math.round(clamp(1200 - (k - 1) * 34.5, 200, 1200));
 }
 
-export function pickLabel(l: LeagueState, pick: DraftPick): string {
+export function pickLabel(l: LeagueState, pick?: DraftPick | null): string {
+  if (!pick) return '已失效选秀权';
   const f = l.teams[pick.f];
   const o = l.teams[pick.o];
   const rn = pick.round === 1 ? '首轮' : '次轮';
   return pick.o === pick.f
     ? `${pick.year} ${rn}（${f?.abbr ?? '?'}）`
     : `${pick.year} ${rn}（${f?.abbr ?? '?'} → ${o?.abbr ?? '?'}）`;
+}
+
+// 休赛期选秀进行中：判断某枚选秀权是否已被选走（防止把刚用过的签二次交易）
+export function isPickSpent(l: LeagueState, pick?: DraftPick | null): boolean {
+  if (!pick || !l.draft) return false;
+  if (pick.year !== l.draft.year) return false;
+  for (let i = 0; i < l.draft.next && i < l.draft.order.length; i++) {
+    const u = l.draft.order[i];
+    if (u.year === pick.year && u.round === pick.round && u.f === pick.f) return true;
+  }
+  return false;
 }
 // 选秀权池构造/滚动（freshPickPool / rollPickPool / PICK_YEARS）见 gen.ts（避免循环依赖）
 
@@ -902,18 +921,26 @@ export function evaluateTrade(
   const me = l.teams[fromTeamId];
   const ai = l.teams[targetTeamId];
   if (!me || !ai || ai.id === me.id) return { accept: false, reason: '目标球队无效' };
+  if (new Set(givePids).size !== givePids.length || new Set(wantPids).size !== wantPids.length) {
+    return { accept: false, reason: '交易筹码包含重复球员' };
+  }
+  if (new Set(givePickIdx).size !== givePickIdx.length || new Set(wantPickIdx).size !== wantPickIdx.length) {
+    return { accept: false, reason: '交易筹码包含重复选秀权' };
+  }
   const give = givePids.map((pid) => me.players.find((p) => p.id === pid)!).filter(Boolean);
   const want = wantPids.map((pid) => ai.players.find((p) => p.id === pid)!).filter(Boolean);
   if (!give.length && givePickIdx.length === 0) return { accept: false, reason: '至少送出一名球员或一枚选秀权' };
   if (!want.length && wantPickIdx.length === 0) return { accept: false, reason: '至少得到一名球员或一枚选秀权' };
-  // 签归属校验
+  // 签归属与已使用校验
   for (const i of givePickIdx) {
     const pk = l.draftPool[i];
     if (!pk || pk.o !== me.id) return { accept: false, reason: '送出的选秀权不属于你（或已失效）' };
+    if (isPickSpent(l, pk)) return { accept: false, reason: '送出的选秀权已在本届选秀中使用，无法再次交易' };
   }
   for (const i of wantPickIdx) {
     const pk = l.draftPool[i];
     if (!pk || pk.o !== ai.id) return { accept: false, reason: '想要的选秀权不属于对方' };
+    if (isPickSpent(l, pk)) return { accept: false, reason: '想要的选秀权已在本届选秀中使用，无法交易' };
   }
   // v2.5.0：Stepien 规则已按用户要求移除（不再限制"连续两年没有首轮签"的交易）
   // 选秀权冻结：超奢侈税线（第一土豪线）的球队不能送出自己的选秀权（真实 NBA 土豪线罚则简化版）
@@ -1055,8 +1082,13 @@ export function applyTrade(
   me.players.push(...want);
   ai.players.push(...give);
   // 选秀权转移：送出的签归对方、要来的签归自己（f 不变，顺位质量按原队战绩）
-  for (const i of givePickIdx) l.draftPool[i].o = ai.id;
-  for (const i of wantPickIdx) l.draftPool[i].o = me.id;
+  for (const i of givePickIdx) if (l.draftPool[i]) l.draftPool[i].o = ai.id;
+  for (const i of wantPickIdx) if (l.draftPool[i]) l.draftPool[i].o = me.id;
+  // 清理已离队球员的锁定记录
+  if (l.lockedPids?.length) {
+    const moved = new Set([...givePids, ...wantPids]);
+    l.lockedPids = l.lockedPids.filter((pid) => !moved.has(pid));
+  }
   sortRoster(me);
   sortRoster(ai);
 }
@@ -1238,6 +1270,13 @@ export function tryAITradeOfferToUser(l: LeagueState, rng: Rng): boolean {
 export function acceptTradeOffer(l: LeagueState, offerId: number): { ok: boolean; reason: string } {
   const of = (l.tradeOffers ?? []).find((o) => o.id === offerId);
   if (!of) return { ok: false, reason: '该报价已失效' };
+  const offseasonWindow = l.offseason && l.offseasonStep <= 1 && (l.offseasonTradeDays ?? 0) > 0;
+  // 休赛期第 3 步有 AI 休赛期主动报价，允许接受；常规赛超过截止日或季后赛期间禁止成交
+  const canAcceptOffseason = l.offseason && (offseasonWindow || l.offseasonStep >= 3);
+  if (!canAcceptOffseason && (l.day >= TRADE_DEADLINE_DAY || l.playoffRounds.length > 0)) {
+    l.tradeOffers = l.tradeOffers.filter((o) => o.id !== offerId);
+    return { ok: false, reason: '交易窗口已关闭（已过交易截止日），该报价已失效' };
+  }
   const ai = l.teams[of.fromTeamId];
   const me = l.teams[l.userTeamId];
   if (!ai || !me) return { ok: false, reason: '球队不存在' };
@@ -1295,10 +1334,11 @@ export function searchTrades(
   const gv = give.reduce((s, p) => s + tradeValue(p), 0) + givePickIdx.reduce((s, i) => s + pv(i), 0);
   if (gv <= 0) return [];
 
-  const myPicks = l.draftPool.map((pk, i) => ({ pk, i })).filter((x) => x.pk.o === me.id);
-  // 备用筹码（用户没勾、但 AI 可能一并想要的）：先试最便宜的角色球员与最低价值的签
+  const locked = new Set(l.lockedPids ?? []);
+  const myPicks = l.draftPool.map((pk, i) => ({ pk, i })).filter((x) => x.pk.o === me.id && !isPickSpent(l, x.pk));
+  // 备用筹码（用户没勾、但 AI 可能一并想要的）：跳过已锁定球员，先试最便宜的角色球员与最低价值的签
   const sparePlayers = me.players
-    .filter((p) => !givePids.includes(p.id))
+    .filter((p) => !givePids.includes(p.id) && !locked.has(p.id))
     .sort((a, b) => tradeValue(a) - tradeValue(b))
     .slice(0, 4);
   const sparePicks = myPicks
@@ -1320,7 +1360,7 @@ export function searchTrades(
       .slice(0, 8);
     const candPicks = l.draftPool
       .map((pk, i) => ({ pk, i, v: pv(i) }))
-      .filter((x) => x.pk.o === ai.id && x.v >= gv * 0.25 && x.v <= gv * 1.9)
+      .filter((x) => x.pk.o === ai.id && !isPickSpent(l, x.pk) && x.v >= gv * 0.25 && x.v <= gv * 1.9)
       .sort((a, b) => a.v - b.v)
       .slice(0, 4);
 
@@ -1453,7 +1493,7 @@ export function searchTradeTargets(
       .slice(0, 10);
     const candPicks = l.draftPool
       .map((pk, i) => ({ pk, i, v: pv(i) * phasePickWeight(aiPhase) }))
-      .filter((x) => x.pk.o === me.id && x.v <= wantVal * 2.2)
+      .filter((x) => x.pk.o === me.id && !isPickSpent(l, x.pk) && x.v <= wantVal * 2.2)
       .sort((a, b) => b.v - a.v)
       .slice(0, 4);
 

@@ -59,9 +59,13 @@ export function RosterView({ api }: { api: GameApi }) {
       api.tick();
     } else if (dragged.secPos === pos) {
       // 拖到自己能打的另一个位置 → 主副互换
-      const res = repositionPlayer(me, pid, pos);
-      api.tick();
-      setNotice(`🏀 ${res.moved.name} 改打 ${POS_CN[pos]}（${POS_CN[res.moved.secPos]} ↔ ${POS_CN[pos]} 主副互换），能力值已按新位置适配`);
+      try {
+        const res = repositionPlayer(me, pid, pos);
+        api.tick();
+        setNotice(`🏀 ${res.moved.name} 改打 ${POS_CN[pos]}（${POS_CN[res.moved.secPos]} ↔ ${POS_CN[pos]} 主副互换），能力值已按新位置适配`);
+      } catch (err) {
+        setNotice(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   };
 
@@ -109,7 +113,7 @@ export function RosterView({ api }: { api: GameApi }) {
     }
   };
 
-  const manual = manualRotation(me);
+  const manual = manualRotation(me) || me.players.some((p) => p.usage != null);
   // 每位置目标分钟合计（警告用）
   const posTotal: Record<string, number> = {};
   for (const p of me.players) {

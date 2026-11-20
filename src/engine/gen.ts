@@ -842,29 +842,48 @@ const POS_PROFILE: Record<Pos, { [k in keyof Attrs]: number }> = {
   C: { three: 0.78, mid: 0.85, inside: 1.08, ath: 0.90, def: 1.05, pas: 0.78, reb: 1.16 },
 };
 
-// 按新位置适配（v1.1 基准制，幂等）：attrs 从球员的「生成基准」（baseAttrs/basePos）
-// 按位置轮廓比例重新计算，而非在当前值上反复乘除——换回去精确还原，多换几次数值不再漂移。
-//（保留 2K overall 量级，避免直接 computeOvr 把 90+ 球星压回 ~70）
-function adaptToPos(p: Player, newPos: Pos): void {
-  const oldPos = p.pos;
-  if (oldPos === newPos) return;
-  const base = p.baseAttrs ?? p.attrs; // 旧档迁移前兜底（migrate 会补 baseAttrs）
-  const basePos = p.basePos ?? oldPos;
-  const baseOvr = p.baseOvr ?? p.ovr;
+// 结合 18 项技能成长/衰减增量后的「基准位置实战属性」（未成长时恒等于 baseAttrs）
+export function effectiveBaseAttrs(p: Player): Attrs {
+  const base = p.baseAttrs ?? p.attrs;
+  if (!p.skills || !p.baseSkills) return { ...base };
+  const curA = attrsFromSkills(p.skills);
+  const baseA = attrsFromSkills(p.baseSkills);
+  const out = {} as Attrs;
+  for (const k of attrKeys()) {
+    out[k] = clamp(Math.round(base[k] + (curA[k] - baseA[k])), 25, 99);
+  }
+  return out;
+}
+
+// 按新位置/最新技能同步 attrs 与 ovr（基准制，幂等：换回去精确还原，且成长/衰老真实同步到实战属性）
+export function syncAttrsFromSkills(p: Player): void {
+  const effBase = effectiveBaseAttrs(p);
+  const effOvr = valueOvr(p);
+  const basePos = p.basePos ?? p.pos;
+  if (p.pos === basePos) {
+    p.attrs = effBase;
+    p.ovr = effOvr;
+    return;
+  }
   const pb = POS_PROFILE[basePos];
-  const pn = POS_PROFILE[newPos];
+  const pn = POS_PROFILE[p.pos];
   const attrs = {} as Attrs;
   let wBase = 0;
   let wNew = 0;
   for (const k of attrKeys()) {
     const ratio = pn[k] / pb[k];
-    attrs[k] = clamp(Math.round(base[k] * ratio), 25, 99);
-    wBase += base[k] * OVR_W[k];
+    attrs[k] = clamp(Math.round(effBase[k] * ratio), 25, 99);
+    wBase += effBase[k] * OVR_W[k];
     wNew += attrs[k] * OVR_W[k];
   }
   p.attrs = attrs;
+  p.ovr = wBase > 0 ? clamp(Math.round(effOvr * (wNew / wBase)), 40, 99) : effOvr;
+}
+
+function adaptToPos(p: Player, newPos: Pos): void {
+  if (p.pos === newPos) return;
   p.pos = newPos;
-  if (wBase > 0) p.ovr = clamp(Math.round(baseOvr * (wNew / wBase)), 40, 99);
+  syncAttrsFromSkills(p);
 }
 
 // ---------- v2.6.2 交易估值口径：与阵容位置脱钩 ----------

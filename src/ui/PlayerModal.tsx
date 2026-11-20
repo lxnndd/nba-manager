@@ -5,11 +5,12 @@ import { heightLabel, weightLabel, wingspanLabel, lbsLabel, feetLabel } from '..
 import { ATTR_CN, POS_CN, attrKeysOrder, money, ovrClass, ovrLabel, fmt1 } from './format';
 
 export function PlayerModal({
-  player, team, onClose,
-}: { player: Player; team: Team; onClose: () => void }) {
+  player, team, roleLabel, onClose,
+}: { player: Player; team?: Team | null; roleLabel?: string; onClose: () => void }) {
   const pg = perGame(player);
   const attrs = attrKeysOrder.map((k) => ({ k, v: player.attrs[k] }));
   const c = player.career;
+  const depth = depthLabel();
   return (
     <div className="modal-mask" onClick={onClose}>
       <div className="modal player-modal" onClick={(e) => e.stopPropagation()}>
@@ -18,7 +19,7 @@ export function PlayerModal({
           <div>
             <div className="player-name">{player.name}</div>
             <div className="player-sub">
-              {team.abbr} · {POS_CN[player.pos]}/{POS_CN[player.secPos]} · {player.age}岁 · {heightLabel(player.height)} · 潜力 {player.potential} 星
+              {team ? team.abbr : (roleLabel ?? '自由球员')} · {POS_CN[player.pos]}/{POS_CN[player.secPos]} · {player.age}岁 · {heightLabel(player.height)} · 潜力 {player.potential} 星
             </div>
             {/* v2.3.0 体测数据（体重/臂展；旧档自动补全） */}
             <div className="player-sub meas" title={`${feetLabel(player.height)}${player.weight ? ` · ${lbsLabel(player.weight)}` : ''}${player.wingspan ? ` · 臂展 ${feetLabel(player.wingspan)}` : ''}`}>
@@ -111,7 +112,7 @@ export function PlayerModal({
             </div>
             <div className="sec-title" style={{ marginTop: 14 }}>定位</div>
             <div className="mini-lines">
-              <div>{ovrLabel(player.ovr)} · {POS_CN[player.pos]} 深度第 {depthLabel()} 位 · 可打 {POS_CN[player.pos]}/{POS_CN[player.secPos]}</div>
+              <div>{ovrLabel(player.ovr)}{depth > 0 ? ` · ${POS_CN[player.pos]} 深度第 ${depth} 位` : ''} · 可打 {POS_CN[player.pos]}/{POS_CN[player.secPos]}</div>
               <div>潜力 {player.potential} 星</div>
               {player.points > 0 && <div className="warn-text">🌱 本休赛期待分配 {player.points} 点（去「休赛期」页加点）</div>}
               {player.injury && <div className="warn-text">🏥 {player.injury.type}，预计伤停 {player.injury.games} 场</div>}
@@ -124,8 +125,10 @@ export function PlayerModal({
   );
 
   function depthLabel(): number {
+    if (!team) return 0;
     const same = team.players.filter((p) => p.pos === player.pos).sort((a, b) => b.ovr - a.ovr);
-    return same.indexOf(player) + 1;
+    const idx = same.indexOf(player);
+    return idx >= 0 ? idx + 1 : 0;
   }
 }
 

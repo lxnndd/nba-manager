@@ -89,22 +89,24 @@ function scorePm(
 // 而此前的权重只看位置与 OVR 线性值 → 全队出手过于平均（文班亚马 11.5 次 < 队友 13.6 次）。
 // ⚠️ 用 WeakMap 以 Team 对象为键：新开档/读档会创建全新 Team 对象 → 缓存自动失效。
 //    （早期版本用 team.id 作键，重开一局时会命中上一局的缓存 → 加成给错球员）
-const roleCache = new WeakMap<Team, { key: string; top: number; second: number }>();
+// 直接扫描确定队内 OVR 前二（每队仅 ~15 人，比字符串键缓存更快且绝不会因同总评交易/二当家变动而失效）
 function coreBoost(team: Team, p: Player): number {
-  const maxOvr = team.players.reduce((m, q) => Math.max(m, q.ovr), 0);
-  const key = `${team.players.length}:${maxOvr}`;
-  let c = roleCache.get(team);
-  if (!c || c.key !== key) {
-    const sorted = [...team.players].sort((a, b) => b.ovr - a.ovr || a.id - b.id);
-    c = { key, top: sorted[0]?.id ?? -1, second: sorted[1]?.id ?? -1 };
-    roleCache.set(team, c);
+  let topId = -1, topOvr = -1;
+  let secId = -1, secOvr = -1;
+  for (const q of team.players) {
+    if (q.ovr > topOvr || (q.ovr === topOvr && q.id < topId)) {
+      secId = topId; secOvr = topOvr;
+      topId = q.id; topOvr = q.ovr;
+    } else if (q.ovr > secOvr || (q.ovr === secOvr && q.id < secId)) {
+      secId = q.id; secOvr = q.ovr;
+    }
   }
   // 系数标定依据（真实 2025-26 赛季场均得分 vs 引擎实测）：
   //   文班亚马 24.3 → 24.9 · 塔图姆 26.8 → 27.0 · 库里 24.5 → 24.8 · 布克 25.6 → 24.3
   //   字母哥 30.4 → 27.3 · 约基奇 29.6 → 25.9 · 爱德华兹 27.6 → 24.9
   // （本引擎的回合模型比真实比赛更"平均主义"，需要用较高的集中度系数补偿）
-  if (p.id === c.top) return 2.5;
-  if (p.id === c.second) return 1.2;
+  if (p.id === topId) return 2.5;
+  if (p.id === secId) return 1.2;
   return 1;
 }
 
@@ -239,10 +241,13 @@ function possession(
     return;
   }
 
-  // 盖帽判定（近筐出手）
+  // 盖帽判定（近筐出手；NBA 口径：被盖帽记作一次投失）
   const rimFactor = shotType === 'inside' ? 1 : shotType === 'mid' ? 0.2 : 0;
   const blkP = rimFactor * clamp(0.12 + (defender.attrs.def - 70) * 0.003 + (defender.height - shooter.height) * 0.012 - (shooter.attrs.ath - 70) * 0.001, 0.015, 0.3);
   if (rng() < blkP) {
+    const sb = box(off, shooter);
+    sb.fga++;
+    if (shotType === 'three') sb.tpa++;
     const db = box(def, defender);
     db.blk++; db.dr++; db.reb++;
     return;
@@ -418,7 +423,7 @@ const planCache = new WeakMap<Team, { sig: string; plans: Record<string, Player[
 
 function rotationSig(team: Team): string {
   let s = String(team.players.length);
-  for (const p of team.players) s += `|${p.id}.${p.min ?? 'a'}.${p.injury ? p.injury.games : 0}`;
+  for (const p of team.players) s += `|${p.id}.${p.pos}.${p.min ?? 'a'}.${p.injury ? p.injury.games : 0}`;
   return s;
 }
 
@@ -484,23 +489,28 @@ function sideLineup(team: Team, minute: number, diff: number, lines?: Map<number
   const POS5: Pos[] = ['PG', 'SG', 'SF', 'PF', 'C'];
   if (manualRotation(team)) {
     const m = Math.max(0, Math.min(47, minute));
-    if (garbage) {
-      // 垃圾时间：优先上"未安排时间"的边缘人（第三阵容）
-      const out: Player[] = [];
-      for (const pos of POS5) {
-        const list = available(posDepth(team, pos));
-        if (!list.length) continue;
-        const third = list.filter((p) => Math.max(0, targetMinutes(p, team)) === 0);
-        const pool = third.length ? third : list;
-        out.push(pool[Math.floor(minute / 2) % pool.length] ?? list[0]);
-      }
-      return out;
-    }
+    const taken = new Set<number>();
     const out: Player[] = [];
     for (const pos of POS5) {
-      const plan = rotationPlan(team, pos);
-      const pick = plan[m];
-      if (pick) out.push(pick);
+      let pick: Player | undefined;
+      if (garbage) {
+        const list = available(posDepth(team, pos)).filter((p) => !taken.has(p.id));
+        if (list.length) {
+          const third = list.filter((p) => Math.max(0, targetMinutes(p, team)) === 0);
+          const pool = third.length ? third : list;
+          pick = pool[Math.floor(minute / 2) % pool.length] ?? list[0];
+        }
+      } else {
+        const plan = rotationPlan(team, pos);
+        const cand = plan[m];
+        if (cand && !taken.has(cand.id)) pick = cand;
+      }
+      // 某位置全员伤停时从相邻位置借替补，防止手动轮换出现 4 打 5
+      if (!pick) {
+        const fb = depthList(team, pos, taken);
+        pick = fb[0];
+      }
+      if (pick) { out.push(pick); taken.add(pick.id); }
     }
     return out;
   }
@@ -640,11 +650,11 @@ export function simulateGame(
     seq++;
   }
 
-  // 加时（最多 3 个；4 节常规时间平局才进入）
+  // 加时（最多 3 个；每个加时 5 分钟 ≈ 常规 48 分钟总回合数的 5/48 = paceAvg / 4.8）
   let ot = 0;
   while (away.score === home.score && ot < 3) {
     ot++;
-    const otTotal = Math.max(12, Math.round((paceAvg / 4.8) * 2));
+    const otTotal = Math.max(12, Math.round(paceAvg / 4.8));
     let oi = 0;
     while (oi < otTotal) {
       const isAwayOff = offFirst ? oi % 2 === 0 : oi % 2 === 1;
@@ -664,7 +674,13 @@ export function simulateGame(
     }
   }
   if (away.score === home.score) {
-    if (rng() < 0.5) away.score++; else home.score++;
+    const winSide = rng() < 0.5 ? away : home;
+    const hero = [...winSide.team.players].sort((a, b) => b.ovr - a.ovr)[0];
+    winSide.score++;
+    if (hero) {
+      const hb = box(winSide, hero);
+      hb.fta++; hb.ftm++; hb.pts++;
+    }
   }
 
   // 分钟换算：每队全场累计 ≈ totalSeq×5（每回合场上 5 人各 +1），折算到 240 分钟

@@ -83,7 +83,7 @@ export function DraftView({ api }: { api: GameApi }) {
         </div>
       </div>
 
-      {view && <PlayerModal player={view} team={l.teams[l.userTeamId]} onClose={() => setView(null)} />}
+      {view && <PlayerModal player={view} team={null} roleLabel="选秀新秀" onClose={() => setView(null)} />}
     </div>
   );
 }

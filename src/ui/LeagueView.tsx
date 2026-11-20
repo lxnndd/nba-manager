@@ -90,15 +90,15 @@ export function LeagueView({ api }: { api: GameApi }) {
           </thead>
           <tbody>
         {ls.map((r, i) => (
-          <tr key={r.player.id} className={r.player.id ? (findTeam(l, r.player) === me.id ? 'row-me' : '') : ''}>
+          <tr key={r.player.id} className={r.teamAbbr === me.abbr ? 'row-me' : ''}>
             <td className="rank">{i + 1}</td>
             <td className="pl">
               <span className="pl-inner">
-                <PlayerFace p={r.player} size="xs" abbr={findAbbr(l, r.player)} />
+                <PlayerFace p={r.player} size="xs" abbr={r.teamAbbr} />
                 <span>{r.player.name}</span>
               </span>
             </td>
-            <td><span className="team-cell"><TeamLogo abbr={findAbbr(l, r.player)} size="xs" />{findAbbr(l, r.player)}</span></td>
+            <td><span className="team-cell"><TeamLogo abbr={r.teamAbbr} size="xs" />{r.teamAbbr}</span></td>
             <td>{POS_CN[r.player.pos]}</td>
             <td className="num">{poMode ? (r.player.poGp ?? 0) : r.player.gp}</td>
             <td className="num hot">{r.value.toFixed(1)}</td>
@@ -255,15 +255,6 @@ function nameOfId(l: LeagueState, pid?: number): string {
     if (p.id === pid) return `${p.name}（已离队）`;
   }
   return '（已退役）';
-}
-
-function findTeam(l: LeagueState, p: Player): number {
-  for (const t of l.teams) if (t.players.some((x) => x.id === p.id)) return t.id;
-  return -1;
-}
-function findAbbr(l: LeagueState, p: Player): string {
-  for (const t of l.teams) if (t.players.some((x) => x.id === p.id)) return t.abbr;
-  return '-';
 }
 
 export type { LeaderStat };

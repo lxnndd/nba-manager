@@ -176,6 +176,8 @@ export function ScheduleView({ api, onSeasonEnd }: { api: GameApi; onSeasonEnd: 
         } else {
           setReport(null);
         }
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : String(e));
       } finally {
         setBusy(false);
         setManualDay(null);

@@ -9,7 +9,7 @@
 //   → finishOffseason(裁至 15、重置、开新赛季)。
 import type { LeagueState, Player, Pos, Team, Skills18, DraftPick } from './types';
 import { playoffChampion, sortRoster, applyTrade, evaluateTrade, tradeValue, pickValue, pickLabel, tryAITradeOfferToUser, lotteryDraw, rookieScaleSalary, SALARY_CAP, TAX_LINE, HARD_CAP, ROSTER_MAX } from './league';
-import { genPlayer, genRookie, genFreeAgent, genDraftClass, realFaPlayer, makeSchedule, resetSeasonStats, salaryFor, STYLE_IDS, COACH_STYLE_IDS, SKILL_KEYS, SKILLS_OFFSET, calcOvr, rollPickPool } from './gen';
+import { genPlayer, genRookie, genFreeAgent, genDraftClass, realFaPlayer, makeSchedule, resetSeasonStats, salaryFor, STYLE_IDS, COACH_STYLE_IDS, SKILL_KEYS, SKILLS_OFFSET, calcOvr, rollPickPool, syncAttrsFromSkills, assignTags } from './gen';
 import { POS_ORDER } from './data';
 import { REAL_FA } from './realRoster';
 import { clamp, mulberry32, pick, randInt, shuffle, type Rng } from './rng';
@@ -28,10 +28,10 @@ export function payrollOf(t: Team): number {
   return t.players.reduce((s, p) => s + (p.salary || 0), 0);
 }
 
-// 球员市场要价（万美元/年）：能力薪资本位 × 0.8，年轻潜力上浮、老将下浮
+// 球员市场要价（万美元/年）：能力薪资本位 × 0.8，年轻高潜（7-10星）上浮、老将下浮
 export function askFor(p: Player): number {
   let ask = salaryFor(p.ovr) * 0.8;
-  if (p.age <= 24 && p.potential - p.ovr >= 6) ask *= 1 + (p.potential - p.ovr) * 0.02;
+  if (p.age <= 24 && p.potential >= 7) ask *= 1 + (p.potential - 6) * 0.04;
   else if (p.age >= 33) ask *= 0.7;
   else if (p.age >= 30) ask *= 0.9;
   return clamp(Math.round(ask / 10) * 10, 250, 4200);
@@ -94,12 +94,10 @@ export function agingPenaltyOf(p: Player): number {
   return 6;
 }
 
-// 技能变化 → 总评重算（基准制：真实名单 = 官方 OVR + 算法增量；虚构初始差为 0 同公式）
+// 技能变化 → 总评、实战七维属性与风格标签同步重算（基准增量制）
 export function recalcOvr(p: Player): void {
-  const base = p.baseSkills ?? p.skills;
-  const baseOvr = p.baseOvr ?? p.ovr;
-  const delta = calcOvr(p.skills) - calcOvr(base);
-  p.ovr = clamp(Math.round(baseOvr + delta), 40, 99);
+  syncAttrsFromSkills(p);
+  if (p.tags) p.tags = assignTags(p);
 }
 
 // 花费 1 点（或扣 1 点）到指定技能；正点需要预算，负点直接扣（老将衰减用）
@@ -258,15 +256,16 @@ export function beginOffseason(l: LeagueState): void {
   for (const team of l.teams) {
     const due = team.players.filter((p) => p.contractYears <= 0);
     if (!due.length) continue;
-    const keep = new Set<number>();
-    for (const pos of POS_ORDER) {
-      const list = team.players.filter((p) => p.pos === pos);
-      if (list.length === 1) keep.add(list[0].id);
-    }
+    const posRem: Record<Pos, number> = { PG: 0, SG: 0, SF: 0, PF: 0, C: 0 };
+    for (const p of team.players) posRem[p.pos]++;
     const allowed = Math.max(0, Math.min(3, team.players.length - 13));
-    const relIds = new Set(
-      due.filter((p) => !keep.has(p.id)).sort((a, b) => a.ovr - b.ovr).slice(0, allowed).map((p) => p.id),
-    );
+    const relIds = new Set<number>();
+    for (const p of [...due].sort((a, b) => a.ovr - b.ovr)) {
+      if (relIds.size >= allowed) break;
+      if (posRem[p.pos] <= 1) continue; // 动态保底：该位置至少留 1 人（防止同位置两人同时到期全放走）
+      posRem[p.pos]--;
+      relIds.add(p.id);
+    }
     for (const p of due) {
       if (relIds.has(p.id)) {
         p.salary = 0;
@@ -532,7 +531,7 @@ export interface FaResult {
 }
 
 export function settleFreeAgency(l: LeagueState, offers: FaOffer[]): FaResult[] {
-  const rng = mulberry32(l.seed * 977 + l.season * 1009 + 7);
+  const rng = mulberry32(l.seed * 977 + l.season * 1009 + (l.faDay ?? 1) * 37 + 7);
   const me = l.teams[l.userTeamId];
   const results: FaResult[] = [];
   const aiBidUsed = new Set<number>(); // 每个 AI 队同窗口只竞价一次
@@ -867,12 +866,14 @@ export function finishOffseason(l: LeagueState): void {
       let p: Player | undefined;
       if (missing) {
         p = pool.find((x) => x.pos === missing);
-        if (!p) {
+        if (p) {
+          const pi = pool.indexOf(p);
+          if (pi >= 0) pool.splice(pi, 1); // 移出局部候选池，防止下一轮 pool.shift() 重复签入同一人
+        } else {
           // 市场无该位置 → 生成一名应急球员
           const created = genFreeAgent(rng, missing);
           created.id = l.playerSeq++;
           l.freeAgents.push(created);
-          pool.push(created);
           p = created;
         }
       } else {

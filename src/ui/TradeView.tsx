@@ -4,7 +4,7 @@
 import { useMemo, useState } from 'react';
 import type { DraftPick, LeagueState, Player, Team } from '../engine/types';
 import {
-  evaluateTrade, applyTrade, tradeValue, pickValue, pickLabel, teamStrength,
+  evaluateTrade, applyTrade, tradeValue, pickValue, pickLabel, isPickSpent, teamStrength,
   payrollOf, SALARY_CAP, TAX_LINE, HARD_CAP, TRADE_DEADLINE_DAY, searchTrades, searchTradeTargets,
   teamPhase, phaseLabel, phaseValue, phasePickWeight,
   type TradeSuggestion, type TargetSuggestion,
@@ -47,21 +47,23 @@ export function TradeView({ api }: { api: GameApi }) {
   const myGive = me.players.filter((p) => giveIds.includes(p.id));
   const theirGive = target ? target.players.filter((p) => wantIds.includes(p.id)) : [];
 
-  const myPicks = sortPicks(l.draftPool.map((pk, i) => ({ pk, i })).filter((x) => x.pk.o === me.id));
+  const myPicks = sortPicks(l.draftPool.map((pk, i) => ({ pk, i })).filter((x) => x.pk.o === me.id && !isPickSpent(l, x.pk)));
   const theirPicks = target
-    ? sortPicks(l.draftPool.map((pk, i) => ({ pk, i })).filter((x) => x.pk.o === target.id))
+    ? sortPicks(l.draftPool.map((pk, i) => ({ pk, i })).filter((x) => x.pk.o === target.id && !isPickSpent(l, x.pk)))
     : [];
+
+  const safePickVal = (i: number) => (l.draftPool[i] ? pickValue(l, l.draftPool[i]) : 0);
 
   const valuation = useMemo(() => {
     if ((!giveIds.length && !givePicks.length) || (!wantIds.length && !wantPicks.length) || !target) return null;
-    const gv = myGive.reduce((s, p) => s + tradeValue(p), 0) + givePicks.reduce((s, i) => s + pickValue(l, l.draftPool[i]), 0);
-    const wv = theirGive.reduce((s, p) => s + tradeValue(p), 0) + wantPicks.reduce((s, i) => s + pickValue(l, l.draftPool[i]), 0);
+    const gv = myGive.reduce((s, p) => s + tradeValue(p), 0) + givePicks.reduce((s, i) => s + safePickVal(i), 0);
+    const wv = theirGive.reduce((s, p) => s + tradeValue(p), 0) + wantPicks.reduce((s, i) => s + safePickVal(i), 0);
     // v2.5.1：同时给出「按我方/对方球队阶段折算后」的价值（决策用的就是折算值）
     const myPh = teamPhase(me, l), theirPh = teamPhase(target, l);
     const myPhaseVal = myGive.reduce((s, p) => s + phaseValue(p, myPh), 0)
-      + givePicks.reduce((s, i) => s + pickValue(l, l.draftPool[i]) * phasePickWeight(myPh), 0);
+      + givePicks.reduce((s, i) => s + safePickVal(i) * phasePickWeight(myPh), 0);
     const theirPhaseVal = theirGive.reduce((s, p) => s + phaseValue(p, theirPh), 0)
-      + wantPicks.reduce((s, i) => s + pickValue(l, l.draftPool[i]) * phasePickWeight(theirPh), 0);
+      + wantPicks.reduce((s, i) => s + safePickVal(i) * phasePickWeight(theirPh), 0);
     return { gv, wv, myPhaseVal, theirPhaseVal };
   }, [giveIds, givePicks, wantIds, wantPicks, target, me, l, myGive, theirGive]);
 

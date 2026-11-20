@@ -1,7 +1,7 @@
 {
   "name": "nba-manager",
   "productName": "NBA经理",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "description": "单机 NBA 球队经理游戏",
   "main": "electron/main.cjs",
@@ -56,7 +56,8 @@
       "signAndEditExecutable": false
     },
     "portable": {
-      "artifactName": "NBA-Manager-${version}.exe"
+      "artifactName": "NBA-Manager-${version}.exe",
+      "useZip": true
     },
     "electronLanguages": [
       "zh-CN",

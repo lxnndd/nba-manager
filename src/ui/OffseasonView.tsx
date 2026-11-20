@@ -43,13 +43,18 @@ export function OffseasonView({ api, onFinished }: { api: GameApi; onFinished: (
   const [draftMsg, setDraftMsg] = useState<string | null>(null);
   // v2.5.0：休赛期交易窗口面板（乐透抽签后 3 天）
   const [showOffseasonTrade, setShowOffseasonTrade] = useState(false);
+  const finishDraftIfDone = () => {
+    if (l.draft && l.draft.next >= l.draft.order.length) draftComplete(l);
+  };
   const draftAutoOne = () => {
     draftPickAuto(l);
+    finishDraftIfDone();
     api.tick();
   };
   // v2.4.0：一键快进到"我持有的签"（中间的 AI 签全部代选）
   const draftFastToMine = () => {
     const steps = draftFastToUserPick(l);
+    finishDraftIfDone();
     setPendingRookie(null);
     setDraftMsg(steps > 0
       ? `已快进 ${steps} 个 AI 签位${draftIsUserTurn(l) ? '，轮到你的签了！' : '（选秀已结束）'}`
@@ -62,11 +67,13 @@ export function OffseasonView({ api, onFinished }: { api: GameApi; onFinished: (
       const best = [...d.class].sort((a, b) => b.ovr - a.ovr)[0];
       if (best) draftPickUser(l, best.id);
     }
+    finishDraftIfDone();
     setPendingRookie(null);
     api.tick();
   };
   const draftUserPick = (pid: number) => {
     draftPickUser(l, pid);
+    finishDraftIfDone();
     setPendingRookie(null);
     setDraftMsg(null);
     api.tick();
@@ -338,8 +345,8 @@ export function OffseasonView({ api, onFinished }: { api: GameApi; onFinished: (
             {lastResults && lastResults.length > 0 && (
               <div className="settle-summary">
                 <div className="sec-title">📝 第 {Math.max(1, faDay - 1)} 天结算 · 你的报价结果</div>
-                {lastResults.slice(-12).map((r) => (
-                  <div key={r.pid} className={`settle-item ${r.ok && r.won ? 'ok' : 'no'}`}>
+                {lastResults.slice(-12).map((r, idx) => (
+                  <div key={`${r.pid}-${idx}`} className={`settle-item ${r.ok && r.won ? 'ok' : 'no'}`}>
                     <span>{r.ok && r.won ? '✅' : '❌'} {r.name}：{r.note}</span>
                     {r.ok && r.won && <span>（{r.years} 年 × {money(r.salary)}/年）</span>}
                   </div>

@@ -35,10 +35,11 @@ const _cleanupSystemDriveDirs = () => {
     try { rmSync(join(t, '%SystemDrive%'), { recursive: true, force: true }); } catch { /* 删不掉就算了 */ }
   }
 };
-setInterval(_cleanupSystemDriveDirs, 3000);
+const _cleanupTimer = setInterval(_cleanupSystemDriveDirs, 3000);
+if (_cleanupTimer.unref) _cleanupTimer.unref();
 process.on('exit', _cleanupSystemDriveDirs);
 
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -57,18 +58,24 @@ app.commandLine.appendSwitch('disable-gpu-sandbox');
 // ---------- v1.0.2：userData 写不了会让 app 直接起不来 ----------
 // 症状：普通用户双击没反应 / 黑屏，但"以管理员身份运行"就正常——因为 app 初始化必须写 userData
 //   （权限策略、目录被提权创建、只读重定向等都会让普通用户写不进去）。
-// 策略：**先探测默认 userData（%APPDATA%\NBA经理）能不能写**——能写就照旧用（旧存档不丢）；
-//   写不了才回退到 exe 同级目录（portable 版在用户自己的目录里，必定可写）。
+// 策略：**先真实写探针文件探测默认 userData（%APPDATA%\NBA经理）能不能写**——
+//   （Windows 上 fs.accessSync(W_OK) 不查 NTFS ACL，容易误报可写）；
+//   写不了才回退到 portable exe 所在真实目录（PORTABLE_EXECUTABLE_DIR 优先于临时解压目录）。
+function canWriteDir(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const probe = path.join(dir, `.write_probe_${process.pid}`);
+  fs.writeFileSync(probe, '1', 'utf-8');
+  fs.unlinkSync(probe);
+}
 try {
-  const defUd = app.getPath('userData');
-  fs.mkdirSync(defUd, { recursive: true });
-  fs.accessSync(defUd, fs.constants.W_OK);
+  canWriteDir(app.getPath('userData'));
 } catch {
   try {
-    const fallback = path.join(path.dirname(process.execPath), 'NBA经理-data');
-    fs.mkdirSync(fallback, { recursive: true });
+    const exeDir = process.env.PORTABLE_EXECUTABLE_DIR || path.dirname(process.execPath);
+    const fallback = path.join(exeDir, 'NBA经理-data');
+    canWriteDir(fallback);
     app.setPath('userData', fallback);
-    console.warn('[nba-manager] 默认 userData 不可写，已回退到 exe 同级目录：' + fallback);
+    console.warn('[nba-manager] 默认 userData 不可写，已回退到程序所在目录：' + fallback);
   } catch { /* 实在不行就用默认路径继续尝试 */ }
 }
 
@@ -139,14 +146,21 @@ function savesDir() {
 }
 
 function safeName(name) {
-  const n = String(name || '').replace(/[\\/:*?"<>|]/g, '_').trim();
+  const n = String(name || '').replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+|\.+$/g, '').trim();
   return n || 'slot';
 }
 
 ipcMain.handle('save:write', (e, name, data) => {
   const file = path.join(savesDir(), safeName(name) + '.json');
-  fs.writeFileSync(file, JSON.stringify(data), 'utf-8');
-  return { ok: true, file };
+  const tmp = `${file}.tmp.${process.pid}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data), 'utf-8');
+    fs.renameSync(tmp, file);
+    return { ok: true, file };
+  } catch (err) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 });
 
 ipcMain.handle('save:list', () => {

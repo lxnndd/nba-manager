@@ -41,26 +41,26 @@ const BRAND_OPTS = (positive: boolean): TeamEventOption[] => (positive
     ]);
 
 const POSITIVE: EventTemplate[] = [
-  { key: 'chemistry', lo: 1, hi: 4, text: (v) => `🤝 更衣室气氛火热，赛后全队加练，化学反应 +${v}`, options: CHEM_OPTS },
+  { key: 'chemistry', lo: 1, hi: 4, text: () => '🤝 更衣室气氛火热，全队情绪高涨（请选择应对方案）', options: CHEM_OPTS },
   { key: 'chemistry', lo: 2, hi: 5, text: (v) => `🍕 球队聚餐团建，化学反应 +${v}` },
   { key: 'discipline', lo: 1, hi: 3, text: (v) => `📋 教练组重罚训练迟到者，纪律 +${v}` },
   { key: 'discipline', lo: 1, hi: 2, text: (v) => `🧊 坚持录像回放课，纪律 +${v}` },
-  { key: 'brand', lo: 1, hi: 4, text: (v) => `📺 登上周五夜赛直播，商业价值 +${v}`, options: BRAND_OPTS },
+  { key: 'brand', lo: 1, hi: 4, text: () => '📺 登上周五夜赛全美直播，曝光大增（请选择应对方案）', options: BRAND_OPTS },
   { key: 'brand', lo: 1, hi: 3, text: (v) => `🤝 签下本地赞助合约，商业价值 +${v}` },
   { key: 'fans', lo: 2, hi: 6, text: (v) => `🔥 赢球吸引新球迷，粉丝 +${v} 万` },
   { key: 'fans', lo: 1, hi: 4, text: (v) => `📍 城市巡回活动人气爆棚，粉丝 +${v} 万` },
 ];
 
 const NEGATIVE: EventTemplate[] = [
-  { key: 'chemistry', lo: -5, hi: -1, text: (v) => `😤 更衣室传出不和谐声音，化学反应 ${v}`, options: CHEM_OPTS },
+  { key: 'chemistry', lo: -5, hi: -1, text: () => '😤 更衣室传出不和谐声音（请选择处理方案）', options: CHEM_OPTS },
   { key: 'discipline', lo: -4, hi: -1, text: (v) => `⏰ 多名球员迟到，球队纪律 ${v}` },
   { key: 'discipline', lo: -3, hi: -1, text: (v) => `📵 球员深夜沉迷游戏被曝光，纪律 ${v}` },
-  { key: 'brand', lo: -4, hi: -1, text: (v) => `📉 负面新闻发酵，商业价值 ${v}`, options: BRAND_OPTS },
+  { key: 'brand', lo: -4, hi: -1, text: () => '📉 球队负面新闻发酵（请选择公关方案）', options: BRAND_OPTS },
   { key: 'brand', lo: -3, hi: -1, text: (v) => `😞 门票滞销，商业价值 ${v}` },
   { key: 'fans', lo: -5, hi: -1, text: (v) => `📊 连败让部分球迷流失，粉丝 ${v} 万` },
 ];
 
-let eventSeq = 1; // 事件 id（内存内，跨休赛期不清零；仅用于键）
+let eventSeq = 1; // 事件 id 基准（结合 l.pendingEvents 最大 id 防读档撞号）
 
 // 每场用户比赛后 45% 概率触发一次；赢球偏正面、输球偏负面。
 // 返回 null 表示未触发；带选项事件会压入 l.pendingEvents（效果待玩家选择）。
@@ -76,8 +76,11 @@ export function rollPostGameEvent(l: LeagueState, won: boolean, day: number, gi:
   const text = `📰 ${tpl.text(v)}`;
   if (tpl.options) {
     // 带选项事件：压入待处理队列（效果待选择；news 同步一条标题）
+    const existingMax = (l.pendingEvents ?? []).reduce((m, e) => Math.max(m, e.id), 0);
+    const nextId = Math.max(eventSeq, existingMax + 1);
+    eventSeq = nextId + 1;
     const ev: PendingTeamEvent = {
-      id: eventSeq++,
+      id: nextId,
       title: text,
       options: tpl.options(positive),
     };

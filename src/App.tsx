@@ -12,6 +12,7 @@ import { DraftView } from './ui/DraftView';
 import { OffseasonView } from './ui/OffseasonView';
 import { useBackdropRotation } from './ui/backdrops';
 import { beginOffseason } from './engine/offseason';
+import { playoffChampion, playoffDone } from './engine/league';
 
 type ViewKey = 'schedule' | 'roster' | 'trade' | 'market' | 'league' | 'draft';
 
@@ -56,7 +57,8 @@ export default function App() {
 
   const l = api.league;
   const me = l.teams[l.userTeamId];
-  const seasonOver = l.day >= l.totalDays && (l.playoffRounds.length > 0) && !l.offseason;
+  const champ = playoffChampion(l);
+  const seasonOver = playoffDone(l) && !l.offseason;
 
   const handleSeasonEnd = () => {
     // 总决结束：颁奖 + 进休赛期（奖项评算幂等；若玩家已先颁奖则跳过）
@@ -79,7 +81,7 @@ export default function App() {
         <header className="topbar">
           <div className="tb-left">
             <span className="logo">🏀 NBA 经理</span>
-            <span className="version">v1.0.2</span>
+            <span className="version">v1.0.3</span>
           </div>
           <div className="tb-right">
             <span className="save-state">{saveClock}</span>
@@ -127,7 +129,7 @@ export default function App() {
 
       {seasonOver && view !== 'schedule' && (
         <div className="season-banner" onClick={() => setView('schedule')}>
-          🏁 本赛季已结束{me.id === l.champion ? '，你们夺冠了！' : ''} · 去「赛程」页颁奖并开启休赛期
+          🏁 本赛季已结束{me.id === champ ? '，你们夺冠了！' : ''} · 去「赛程」页开启休赛期
         </div>
       )}
     </div>
