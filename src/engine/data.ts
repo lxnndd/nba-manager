@@ -196,7 +196,7 @@ export const FIRST_EN = [
   'Jalen', 'Tyrese', 'Ja', 'Luka', 'Devin', 'Shai', 'Anthony', 'Trae', 'Zion', 'Paolo',
   'Jayson', 'Jaylen', 'Evan', 'Chet', 'Amen', 'Ausar', 'Brandon', 'Cam', 'Cade', 'Collin',
   'Dereck', 'Desmond', 'Donovan', 'Franz', 'Grant', 'Isaiah', 'Jabari', 'Keegan', 'Mark', 'Miles',
-  'Nicolas', 'Oscar', 'Quentin', 'Reed', 'Scoot', 'Tari', 'Tyrese', 'Victor', 'Walker', 'Xavier',
+  'Nicolas', 'Oscar', 'Quentin', 'Reed', 'Scoot', 'Tari', 'Victor', 'Walker', 'Xavier',
 ];
 export const LAST_EN = [
   'Anderson', 'Bailey', 'Banks', 'Barnes', 'Bates', 'Bell', 'Booker', 'Brooks', 'Carter', 'Clarke',

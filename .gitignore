@@ -7,6 +7,7 @@ release/
 # 临时/调试脚本
 tools/.selfTest.cjs
 tools/.tmp.cjs
+tools/.tmp/
 tools/temp-*.mjs
 tools/temp-*.ts
 .test-out/

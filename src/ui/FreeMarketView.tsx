@@ -1,9 +1,6 @@
-// 赛季中自由球员市场（v0.3.3）：从开档第一赛季即开放
-// 规则：帽下自由签 / 帽上底薪（≤300万）或中产（≤1300万，每队每赛季 1 次，超税线无中产）
-//       / 硬顶队仅底薪；报价 ≥ 要价 85% 即时成交（无 AI 竞价——AI 只在休赛期行动）。
-// 休赛期的竞价式市场见 OffseasonView（另含 AI 竞争与补强）。
+// 赛季中自由球员市场：搜索 / 排序 / 位置与可签筛选 / 快捷报价
 import { useMemo, useState } from 'react';
-import { askFor, signFreeAgentNow, MIN_SALARY, type FaResult } from '../engine/offseason';
+import { askFor, signFreeAgentNow, canSign, MIN_SALARY, MID_LEVEL, type FaResult } from '../engine/offseason';
 import { SALARY_CAP, TAX_LINE, ROSTER_MAX, payrollOf } from '../engine/league';
 import { money, ovrClass, POS_CN } from './format';
 import { PlayerFace } from './PlayerFace';
@@ -19,25 +16,33 @@ export function FreeMarketView({ api }: { api: GameApi }) {
   const [offers, setOffers] = useState<Record<number, DraftOffer>>({});
   const [lastResult, setLastResult] = useState<FaResult | null>(null);
   const [busy, setBusy] = useState(false);
-  // v2.0：点击球员名字查看球员信息（18 项技能/潜力/生涯）
   const [view, setView] = useState<Player | null>(null);
+  const [posFilter, setPosFilter] = useState<Pos | 'ALL'>('ALL');
+  const [query, setQuery] = useState('');
+  const [sortBy, setSortBy] = useState<'ovr' | 'age' | 'ask'>('ovr');
+  const [onlyAffordable, setOnlyAffordable] = useState(false);
 
-  const payroll = payrollOf(me.players);
+  const payroll = payrollOf(me);
   const overCap = payroll > SALARY_CAP;
   const overTax = payroll > TAX_LINE;
   const rosterFull = me.players.length >= ROSTER_MAX;
 
-  // v2.5.0：按位置筛选（五个位置 + 全部）
-  const [posFilter, setPosFilter] = useState<Pos | 'ALL'>('ALL');
-  // ⚠️ 依赖里必须带 length：引擎对 freeAgents 是"就地增删"（splice/push），
-  // 数组引用不变 → 只用 [l.freeAgents] 时 useMemo 不会重算，
-  // 表现就是"签约成功后球员没立即消失，切换两次才刷新"。
-  const faSorted = useMemo(
-    () => [...l.freeAgents]
-      .filter((p) => posFilter === 'ALL' || p.pos === posFilter || p.secPos === posFilter)
-      .sort((a, b) => b.ovr - a.ovr || b.potential - a.potential || a.id - b.id),
-    [l.freeAgents, l.freeAgents.length, posFilter],
-  );
+  const faSorted = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return [...l.freeAgents]
+      .filter((p) => {
+        if (posFilter !== 'ALL' && p.pos !== posFilter && p.secPos !== posFilter) return false;
+        if (q && !p.name.toLowerCase().includes(q)) return false;
+        if (onlyAffordable && !canSign(l, me, Math.round((askFor(p) * 0.85) / 10) * 10)) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        if (sortBy === 'age') return a.age - b.age || b.ovr - a.ovr;
+        if (sortBy === 'ask') return askFor(a) - askFor(b) || b.ovr - a.ovr;
+        return b.ovr - a.ovr || b.potential - a.potential || a.id - b.id;
+      });
+  }, [l, l.freeAgents, l.freeAgents.length, posFilter, query, sortBy, onlyAffordable, me]);
+
   const posCount = useMemo(() => {
     const c: Record<string, number> = { ALL: l.freeAgents.length, PG: 0, SG: 0, SF: 0, PF: 0, C: 0 };
     for (const p of l.freeAgents) {
@@ -100,7 +105,6 @@ export function FreeMarketView({ api }: { api: GameApi }) {
       </div>
 
       <div className="action-card card-col">
-        {/* v2.7.0：标题在左、位置筛选移到右上角（说明性文字已移除，规则统一放在主菜单规则页） */}
         <div className="card-head">
           <div className="action-title">💼 自由球员市场</div>
           <div className="head-tools">
@@ -111,7 +115,26 @@ export function FreeMarketView({ api }: { api: GameApi }) {
             ))}
           </div>
         </div>
-        {rosterFull && <div className="warn-text" style={{ marginBottom: 8 }}>⚠️ 名单已满 {ROSTER_MAX} 人：请先裁人/交易腾出名额。</div>}
+        <div className="filter-bar">
+          <input
+            className="filter-input"
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索球员姓名…"
+          />
+          <select className="filter-select" value={sortBy} onChange={(e) => setSortBy(e.target.value as 'ovr' | 'age' | 'ask')}>
+            <option value="ovr">按总评降序</option>
+            <option value="age">按年龄升序</option>
+            <option value="ask">按要价升序</option>
+          </select>
+          <label className="filter-check">
+            <input type="checkbox" checked={onlyAffordable} onChange={(e) => setOnlyAffordable(e.target.checked)} />
+            <span>仅看可签</span>
+          </label>
+          <span className="dim">显示 {faSorted.length} / {l.freeAgents.length} 人</span>
+        </div>
+        {rosterFull && <div className="warn-text" style={{ marginBottom: 8 }}>⚠️ 名单已满 {ROSTER_MAX} 人：请先裁人或交易腾出名额。</div>}
 
         <div className="fa-table">
           {faSorted.map((p) => (
@@ -133,7 +156,7 @@ export function FreeMarketView({ api }: { api: GameApi }) {
               </button>
             </div>
           ))}
-          {faSorted.length === 0 && <div className="hint">暂无球员</div>}
+          {faSorted.length === 0 && <div className="hint">没有符合条件的自由球员</div>}
         </div>
 
         {offeredList.length > 0 && (
@@ -143,6 +166,7 @@ export function FreeMarketView({ api }: { api: GameApi }) {
               const p = l.freeAgents.find((x) => x.id === pid);
               if (!p) return null;
               const ask = askFor(p);
+              const floor85 = Math.max(250, Math.ceil((ask * 0.85) / 10) * 10);
               return (
                 <div className="offer-item" key={pid}>
                   <span className="fa-name">{p.name} <span className={`ovr-badge sm ${ovrClass(p.ovr)}`}>{p.ovr}</span></span>
@@ -153,9 +177,25 @@ export function FreeMarketView({ api }: { api: GameApi }) {
                   </span>
                   <span className="salary-stepper">
                     <button className="btn sm" onClick={() => setOffers((prev) => ({ ...prev, [pid]: { ...prev[pid], salary: Math.max(250, prev[pid].salary - 100) } }))}>−100</button>
-                    <b>{money(salary)}/年</b>
+                    <input
+                      className="salary-num-input"
+                      type="number"
+                      min={250}
+                      max={4200}
+                      step={50}
+                      value={salary}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (!Number.isNaN(v)) setOffers((prev) => ({ ...prev, [pid]: { ...prev[pid], salary: Math.max(250, Math.min(4200, v)) } }));
+                      }}
+                    />
+                    <span className="dim">万/年</span>
                     <button className="btn sm" onClick={() => setOffers((prev) => ({ ...prev, [pid]: { ...prev[pid], salary: Math.min(4200, prev[pid].salary + 100) } }))}>+100</button>
+                    <button className="btn sm" onClick={() => setOffers((prev) => ({ ...prev, [pid]: { ...prev[pid], salary: floor85 } }))}>85%底线</button>
                     <button className="btn sm" onClick={() => setOffers((prev) => ({ ...prev, [pid]: { ...prev[pid], salary: ask } }))}>按要价</button>
+                    {!overTax && !l.midUsed[me.id] && (
+                      <button className="btn sm" onClick={() => setOffers((prev) => ({ ...prev, [pid]: { ...prev[pid], salary: MID_LEVEL } }))}>中产</button>
+                    )}
                     <button className="btn sm" onClick={() => setOffers((prev) => ({ ...prev, [pid]: { ...prev[pid], salary: MIN_SALARY } }))}>底薪</button>
                   </span>
                   <button className="btn primary sm" disabled={busy} onClick={() => doSign(pid)}>✍️ 签约</button>
@@ -166,7 +206,7 @@ export function FreeMarketView({ api }: { api: GameApi }) {
         )}
 
         {lastResult && (
-          <div className={`settle-summary`}>
+          <div className="settle-summary">
             <div className={`settle-item ${lastResult.ok ? 'ok' : 'no'}`}>
               {lastResult.ok ? '✅' : '❌'} {lastResult.name}：{lastResult.note}
               {lastResult.ok && <span>（{lastResult.years} 年 × {money(lastResult.salary)}/年）</span>}

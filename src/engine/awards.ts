@@ -40,13 +40,42 @@ interface Cand {
   team: Team;
 }
 
-// 综合票分（MVP 尺度）：贡献线 × 战绩 × 出勤 + 能力背书
+// 综合票分（通用尺度）：贡献线 × 战绩 × 出勤 + 能力背书
 function rankScore(c: Cand): number {
   return lineScore(c.p) * winFactor(c.team) * Math.min(1, c.p.gp / 70) + c.p.ovr * 0.25;
 }
 
+// MVP 票分：平衡攻防效率与传控，同时考虑近年连庄审美疲劳
+function mvpScore(c: Cand, l: LeagueState): number {
+  const d = perG(c.p);
+  const fgPct = c.p.stats.fga > 0 ? c.p.stats.fgm / c.p.stats.fga : 0.45;
+  const perf =
+    d.pts
+    + d.ast * 1.45
+    + d.reb * 0.95
+    + d.stl * 1.6
+    + d.blk * 1.35
+    - d.tov * 1.4
+    + (fgPct - 0.45) * 10;
+  const mvpWinF = 0.72 + winRate(c.team) * 0.72;
+  let score = perf * mvpWinF * Math.min(1, c.p.gp / 70) + c.p.ovr * 0.12;
+  const n = l.history.length;
+  const last1 = n >= 1 ? l.history[n - 1] : null;
+  const last2 = n >= 2 ? l.history[n - 2] : null;
+  if (last1?.mvpId === c.p.id) {
+    score *= last2?.mvpId === c.p.id ? 0.91 : 0.955;
+  }
+  return score;
+}
+
 function entryOf(c: Cand): AwardEntry {
   return { playerId: c.p.id, teamId: c.team.id };
+}
+
+export function addPlayerAward(p: Player | undefined, label: string): void {
+  if (!p) return;
+  p.awardsHistory = p.awardsHistory ?? [];
+  if (!p.awardsHistory.includes(label)) p.awardsHistory.push(label);
 }
 
 export function computeSeasonAwards(l: LeagueState): void {
@@ -70,29 +99,51 @@ export function computeSeasonAwards(l: LeagueState): void {
   const gpMin = (n: number) => cands.filter((c) => c.p.gp >= n);
   const g65 = gpMin(65); // MVP / All-NBA 出勤门槛（参考真实 65 场规则）
 
-  // ---- MVP：贡献线 × 战绩因子 × 出勤 ----
-  const mvpList = [...g65].sort((x, y) => rankScore(y) - rankScore(x));
+  // ---- MVP：攻防效率 × 战绩因子 × 审美疲劳调节 ----
+  const mvpList = [...g65].sort((x, y) => mvpScore(y, l) - mvpScore(x, l));
   if (mvpList.length) a.mvp = entryOf(mvpList[0]);
 
-  // ---- DPOY：防守属性 + 抢断盖帽产量 + 防守篮板 + 护框身高 + 战绩 ----
-  const dpoyScore = (c: Cand) =>
-    c.p.attrs.def * 0.55 + (c.p.stats.stl + c.p.stats.blk) / Math.max(1, c.p.gp) * 2.8
-    + perG(c.p).reb * 0.25 + Math.max(0, c.p.height - 78) * 0.3 + winFactor(c.team) * 2;
-  const dpoyList = gpMin(60).sort((x, y) => dpoyScore(y) - dpoyScore(x));
+  // ---- DPOY：防守属性 + 抢断盖帽产量 + 防守篮板 + 护框身高 + 战绩（要求主力出场时间 ≥24 分钟） ----
+  const dpoyScore = (c: Cand) => {
+    const pg = perG(c.p);
+    const minFactor = Math.min(1, pg.min / 32);
+    return (
+      c.p.attrs.def * 0.55
+      + (pg.stl + pg.blk) * 2.8
+      + pg.reb * 0.25
+      + Math.max(0, c.p.height - 78) * 0.3
+      + winFactor(c.team) * 2
+    ) * (0.5 + 0.5 * minFactor);
+  };
+  const g60 = gpMin(60);
+  const g60Min24 = g60.filter((c) => perG(c.p).min >= 24);
+  const dpoyBase = g60Min24.length >= 5 ? g60Min24 : g60.filter((c) => perG(c.p).min >= 18);
+  const dpoyPool = dpoyBase.length ? dpoyBase : g60;
+  const dpoyList = [...dpoyPool].sort((x, y) => dpoyScore(y) - dpoyScore(x));
   if (dpoyList.length) a.dpoy = entryOf(dpoyList[0]);
 
-  // ---- All-NBA：后场 2 + 前场 3 × 3 阵（65 场门槛） ----
-  const bySide = (side: Pos[]) => {
-    const list = g65.filter((c) => side.includes(c.p.pos)).sort((x, y) => rankScore(y) - rankScore(x));
-    return list;
+  // ---- All-NBA：后场 2 + 前场 3 × 3 阵（65 场门槛，人数不足按总分补齐 5 人） ----
+  const bySide = (side: Pos[]) =>
+    g65.filter((c) => side.includes(c.p.pos)).sort((x, y) => rankScore(y) - rankScore(x));
+  const nbaAll = [...g65].sort((x, y) => rankScore(y) - rankScore(x));
+  const nbaUsed = new Set<number>();
+  const takeNba = (pool: Cand[], n: number): AwardEntry[] => {
+    const out: AwardEntry[] = [];
+    for (const c of pool) {
+      if (out.length >= n) break;
+      if (!nbaUsed.has(c.p.id)) { out.push(entryOf(c)); nbaUsed.add(c.p.id); }
+    }
+    return out;
   };
   const bcAll = bySide(BACKCOURT);
   const fcAll = bySide(FRONTCOURT);
   for (let t = 0; t < 3; t++) {
-    a.allNba[t] = [
-      ...bcAll.slice(t * 2, t * 2 + 2),
-      ...fcAll.slice(t * 3, t * 3 + 3),
-    ].map(entryOf);
+    const picked = [
+      ...takeNba(bcAll.slice(t * 2), 2),
+      ...takeNba(fcAll.slice(t * 3), 3),
+    ];
+    if (picked.length < 5) picked.push(...takeNba(nbaAll, 5 - picked.length));
+    a.allNba[t] = picked;
   }
 
   // ---- 最佳第六人：替补（首发场次 < 一半）为主力贡献 ----
@@ -107,8 +158,6 @@ export function computeSeasonAwards(l: LeagueState): void {
   if (rotList.length) a.rookie = entryOf(rotList[0]);
 
   // ---- 新秀一阵二阵：后场 2 + 前场 3 × 2 阵 ----
-  // v2.5.0：门槛放宽到 20 场，且某一阵某侧人数不足时**按总分补齐到 5 人**
-  //   （此前前场/后场新秀不够会出现"二阵只有 4 个人"）
   const rkPool = cands.filter((c) => c.p.exp === 1 && c.p.gp >= 20);
   const rkSide = (side: Pos[]) =>
     rkPool.filter((c) => side.includes(c.p.pos)).sort((x, y) => rotScore(y) - rotScore(x));
@@ -129,13 +178,12 @@ export function computeSeasonAwards(l: LeagueState): void {
       ...takeRk(rkBc.slice(t * 2), 2),
       ...takeRk(rkFc.slice(t * 3), 3),
     ];
-    if (picked.length < 5) picked.push(...takeRk(rkAll, 5 - picked.length)); // 补齐
+    if (picked.length < 5) picked.push(...takeRk(rkAll, 5 - picked.length));
     a.allRookie[t] = picked;
   }
 
-  // ---- v2.0 All-Defense 一阵二阵：后场 2 + 前场 3 × 2 阵（按 DPOY 尺度，60 场门槛） ----
-  // v2.5.0：同样在人数不足时按防守分补齐到 5 人
-  const defPool = gpMin(60);
+  // ---- v2.0 All-Defense 一阵二阵：后场 2 + 前场 3 × 2 阵（按 DPOY 尺度，60 场 & 出场门槛） ----
+  const defPool = dpoyPool;
   const defSide = (side: Pos[]) =>
     defPool.filter((c) => side.includes(c.p.pos)).sort((x, y) => dpoyScore(y) - dpoyScore(x));
   const dAll = [...defPool].sort((x, y) => dpoyScore(y) - dpoyScore(x));
@@ -160,6 +208,21 @@ export function computeSeasonAwards(l: LeagueState): void {
   }
 
   l.awards = a;
+
+  // 记录个人荣誉履历（供 PlayerModal 展示）
+  const pMap = new Map<number, Player>();
+  for (const c of cands) pMap.set(c.p.id, c.p);
+  const tag = (e: AwardEntry | null, name: string) => { if (e) addPlayerAward(pMap.get(e.playerId), `S${l.season} ${name}`); };
+  tag(a.mvp, 'MVP');
+  tag(a.dpoy, '最佳防守');
+  tag(a.sixth, '最佳第六人');
+  tag(a.rookie, '最佳新秀');
+  const nbaNames = ['最佳一阵', '最佳二阵', '最佳三阵'];
+  a.allNba.forEach((arr, idx) => arr.forEach((e) => tag(e, nbaNames[idx])));
+  const rkNames = ['新秀一阵', '新秀二阵'];
+  a.allRookie.forEach((arr, idx) => arr.forEach((e) => tag(e, rkNames[idx])));
+  const defNames = ['防守一阵', '防守二阵'];
+  a.allDefense.forEach((arr, idx) => arr.forEach((e) => tag(e, defNames[idx])));
 }
 
 // ---------- v2.0 总决赛 MVP（独立于常规奖）：冠军球队总决赛累计战报（finalsAccum）贡献线最高 ----------

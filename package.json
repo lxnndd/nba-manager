@@ -1,14 +1,16 @@
 {
   "name": "nba-manager",
   "productName": "NBA经理",
-  "version": "1.0.3",
+  "version": "1.2.0",
   "private": true,
   "description": "单机 NBA 球队经理游戏",
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "dist": "node tools/patch-portable-nsi.mjs && npm run build && electron-builder --win portable && node tools/prune-old-releases.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "esbuild src/engine/selfTest.ts --bundle --platform=node --format=cjs --outfile=tools/.selfTest.cjs && node tools/.selfTest.cjs",
+    "dist": "npm run build && electron-builder --win portable && node tools/prune-old-releases.mjs",
     "dist:dir": "npm run build && electron-builder --win dir",
     "prune": "node tools/prune-old-releases.mjs"
   },
@@ -56,8 +58,7 @@
       "signAndEditExecutable": false
     },
     "portable": {
-      "artifactName": "NBA-Manager-${version}.exe",
-      "useZip": true
+      "artifactName": "NBA-Manager-${version}.exe"
     },
     "electronLanguages": [
       "zh-CN",

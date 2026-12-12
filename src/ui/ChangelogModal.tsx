@@ -1,15 +1,21 @@
-// v1.0.3 更新弹窗（公测版）：只写本次更新内容
-const VERSION = '1.0.3';
+import { useEffect } from 'react';
+
+const VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.0';
 
 const ITEMS: string[] = [
-  '📈 球员成长与衰老真正进入实战：休赛期加点与老将下滑现在会同步改变比赛里的投篮、防守、篮板和传球表现，并刷新球星风格标签。',
-  '💾 存档更稳：写盘改为临时文件原子替换防坏档；切回主菜单或关闭窗口自动补存最后一步；便携版回退存档不再落在临时目录。',
-  '⚖️ 修复选秀与交易漏洞：已选完的选秀权不能再被二次交易；手动选完第 60 签自动收尾；交易截止日后旧 AI 报价失效；搜索器不再动用已锁定球员。',
-  '🏀 修复比赛模拟细节：手动轮换伤病潮不再 4 打 5；修正加时赛时长翻倍与被盖帽不计出手；季后赛恢复 2-2-1-1-1 主客场交替；乐透概率校准为 100%。',
-  '⚡ 内存与流畅度优化：50 张背景照片改为按需预加载大幅降内存；球员数据榜去掉重复遍历更顺滑；修复更新弹窗符号裸显、自由球员/新秀详情错显队名等界面小错。',
+  '🎨 视觉与布局全面升级：赛场深色主题、顶栏球队胶囊、双栏赛程卡片、交易与属性页单行对齐、新秀潜能分级色条。',
+  '🏆 十年王朝长线平衡：收紧工资帽与自由市场生态、确保乐透区持续产出 90+ 天才新秀、优化助攻分布与 MVP 审美疲劳机制、荣誉殿堂完整保留退役传奇姓名。',
+  '🏀 比赛与经理掌控力提升：新增 6 犯毕业、体能与罚球细化模拟、休赛期到期球员自主续约/放走、裁员 50% 死钱与防误点确认、新援 25 天交易冷静期。',
+  '💾 存档与轻量化升级：3 个独立存档槽位 + 自动备份与关窗同步落盘；头像与比赛背景全面转 WebP，体积大幅瘦身，修复受限权限下双击报错。',
 ];
 
 export function ChangelogModal({ onClose }: { onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
   return (
     <div className="modal-mask" onClick={onClose}>
       <div className="modal changelog-modal" onClick={(e) => e.stopPropagation()}>

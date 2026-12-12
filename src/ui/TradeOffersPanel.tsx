@@ -1,31 +1,36 @@
-// v2.3 AI 主动报价卡（球队动态 / 休赛期共用）：显示 AI 想怎么换，玩家一键接受或拒绝
+// v2.3 AI 主动报价卡（球队动态 / 休赛期共用）：支持球员点击详情、确认防误触与反馈保留
 import { useState } from 'react';
-import type { LeagueState } from '../engine/types';
+import type { AiTradeOffer, LeagueState, Player, Team } from '../engine/types';
 import { acceptTradeOffer, rejectTradeOffer, pickLabel, pickValue, tradeValue } from '../engine/league';
 import { POS_CN, money } from './format';
 import { TeamLogo } from './TeamLogo';
 import { PlayerFace } from './PlayerFace';
+import { PlayerModal } from './PlayerModal';
+import { ConfirmModal } from './ConfirmModal';
 
 export function TradeOffersPanel({ l, onAction, heading }: {
   l: LeagueState; onAction: () => void; heading?: string;
 }) {
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [view, setView] = useState<{ p: Player; t: Team } | null>(null);
+  const [confirmOffer, setConfirmOffer] = useState<AiTradeOffer | null>(null);
   const offers = l.tradeOffers ?? [];
-  if (!offers.length) return null;
+  if (!offers.length && !msg) return null;
   const me = l.teams[l.userTeamId];
 
   const playerVal = (teamId: number, pid: number) => {
-    const p = l.teams[teamId].players.find((q) => q.id === pid);
+    const p = l.teams[teamId]?.players.find((q) => q.id === pid);
     return p ? tradeValue(p) : 0;
   };
   const pickVal = (idx: number) => (l.draftPool[idx] ? pickValue(l, l.draftPool[idx]) : 0);
 
   return (
     <div className="trade-offers">
-      <div className="section-title">{heading ?? `📨 AI 交易报价（${offers.length}）`}</div>
+      {offers.length > 0 && <div className="section-title">{heading ?? `📨 AI 交易报价（${offers.length}）`}</div>}
       {msg && <div className={`verdict ${msg.ok ? 'ok' : 'no'}`} onClick={() => setMsg(null)}>{msg.text}（点击关闭）</div>}
       {offers.map((of) => {
         const ai = l.teams[of.fromTeamId];
+        if (!ai) return null;
         const giveV = of.givePids.reduce((s, pid) => s + playerVal(me.id, pid), 0)
           + of.givePickIdx.reduce((s, i) => s + pickVal(i), 0);
         const wantV = of.wantPids.reduce((s, pid) => s + playerVal(ai.id, pid), 0)
@@ -53,10 +58,10 @@ export function TradeOffersPanel({ l, onAction, heading }: {
                   const p = me.players.find((q) => q.id === pid);
                   if (!p) return null;
                   return (
-                    <div className="to-item" key={pid}>
+                    <div className="to-item clickable" key={pid} onClick={() => setView({ p, t: me })} title="点击查看球员详情">
                       <PlayerFace p={p} size="xs" />
                       <span className="to-name">{p.name}</span>
-                      <span className="to-meta">{POS_CN[p.pos]} {p.pos}/{p.secPos} · OVR {p.ovr} · {p.age}岁 · {money(p.salary)}</span>
+                      <span className="to-meta">{POS_CN[p.pos]}/{POS_CN[p.secPos]} · OVR {p.ovr} · {p.age}岁 · {money(p.salary)}</span>
                     </div>
                   );
                 })}
@@ -75,10 +80,10 @@ export function TradeOffersPanel({ l, onAction, heading }: {
                   const p = ai.players.find((q) => q.id === pid);
                   if (!p) return null;
                   return (
-                    <div className="to-item" key={pid}>
+                    <div className="to-item clickable" key={pid} onClick={() => setView({ p, t: ai })} title="点击查看球员详情">
                       <PlayerFace p={p} size="xs" />
                       <span className="to-name">{p.name}</span>
-                      <span className="to-meta">{POS_CN[p.pos]} {p.pos}/{p.secPos} · OVR {p.ovr} · {p.age}岁 · {money(p.salary)}</span>
+                      <span className="to-meta">{POS_CN[p.pos]}/{POS_CN[p.secPos]} · OVR {p.ovr} · {p.age}岁 · {money(p.salary)}</span>
                     </div>
                   );
                 })}
@@ -93,19 +98,10 @@ export function TradeOffersPanel({ l, onAction, heading }: {
             </div>
             <div className="to-foot">
               <span className={`to-diff ${wantV >= giveV ? 'good' : 'bad'}`}>
-                {wantV >= giveV ? `赚 ${(wantV - giveV).toFixed(1)}` : `亏 ${(giveV - wantV).toFixed(1)}`}（估值口径 75=1.0，每 +10 翻倍）
+                {wantV >= giveV ? `估值净赚 ${(wantV - giveV).toFixed(1)}` : `估值净亏 ${(giveV - wantV).toFixed(1)}`}
               </span>
               <div className="btn-row">
-                <button
-                  className="btn primary sm"
-                  onClick={() => {
-                    const r = acceptTradeOffer(l, of.id);
-                    setMsg({ ok: r.ok, text: r.ok ? `✅ ${r.reason}` : `❌ ${r.reason}` });
-                    onAction();
-                  }}
-                >
-                  ✓ 接受交易
-                </button>
+                <button className="btn primary sm" onClick={() => setConfirmOffer(of)}>✓ 接受交易</button>
                 <button
                   className="btn danger sm"
                   onClick={() => {
@@ -122,6 +118,21 @@ export function TradeOffersPanel({ l, onAction, heading }: {
           </div>
         );
       })}
+      {confirmOffer && (
+        <ConfirmModal
+          title="确认接受报价"
+          message={`确定与 ${l.teams[confirmOffer.fromTeamId]?.name ?? '对方'} 完成这笔交易吗？`}
+          confirmText="确认成交"
+          onCancel={() => setConfirmOffer(null)}
+          onConfirm={() => {
+            const r = acceptTradeOffer(l, confirmOffer.id);
+            setConfirmOffer(null);
+            setMsg({ ok: r.ok, text: r.ok ? `✅ ${r.reason}` : `❌ ${r.reason}` });
+            onAction();
+          }}
+        />
+      )}
+      {view && <PlayerModal player={view.p} team={view.t} onClose={() => setView(null)} />}
     </div>
   );
 }

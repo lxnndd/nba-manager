@@ -18,6 +18,11 @@ interface EventTemplate {
 
 const fx = (key: MetaKey, delta: number) => ({ key, delta });
 
+export function pushNews(l: LeagueState, msg: string): void {
+  l.news.push(msg);
+  if (l.news.length > 90) l.news.splice(0, l.news.length - 90);
+}
+
 // 更衣室类：正面 = 士气高涨；负面 = 传出不和谐声音。两组选项都"有得有失"。
 const CHEM_OPTS = (positive: boolean): TeamEventOption[] => (positive
   ? [
@@ -86,12 +91,12 @@ export function rollPostGameEvent(l: LeagueState, won: boolean, day: number, gi:
     };
     // 只保留最近 5 条待处理事件（防积压）
     l.pendingEvents = [...(l.pendingEvents ?? []), ev].slice(-5);
-    l.news.push(text);
+    pushNews(l, text);
     return;
   }
   if (tpl.key === 'fans') team.fans = clamp(team.fans + v, 20, 600);
   else team[tpl.key] = clamp(team[tpl.key] + v, 0, 100);
-  l.news.push(text);
+  pushNews(l, text);
 }
 
 // 玩家选择事件处理方案 → 应用效果并移除事件
@@ -107,6 +112,6 @@ export function resolveTeamEvent(l: LeagueState, eventId: number, option: TeamEv
   const ev = l.pendingEvents.find((e) => e.id === eventId);
   if (ev) {
     l.pendingEvents = l.pendingEvents.filter((e) => e.id !== eventId);
-    l.news.push(`✅ 已处理：${option.label}`);
+    pushNews(l, `✅ 已处理：${option.label}`);
   }
 }

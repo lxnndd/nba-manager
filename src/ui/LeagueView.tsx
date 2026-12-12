@@ -1,7 +1,7 @@
-// 联盟视图：排名（可点进球队详情）+ 数据榜（无效率）+ 荣誉殿堂
-import { useState } from 'react';
-import type { LeagueState, Player, SeasonRecord, Team } from '../engine/types';
-import { standings, leaders, payrollOf, teamStrength } from '../engine/league';
+// 联盟视图：排名（可点进球队详情）+ 数据榜（筛选/分页/点击详情）+ 荣誉殿堂
+import { useMemo, useState } from 'react';
+import type { LeagueState, Player, Pos, SeasonRecord, Team } from '../engine/types';
+import { standings, leaders, payrollOf, teamStrength, SALARY_CAP } from '../engine/league';
 import { POS_CN, STAT_CN, ovrClass, money, perGameLine } from './format';
 import { AwardsPanel } from './AwardsPanel';
 import { PlayerFace } from './PlayerFace';
@@ -20,17 +20,44 @@ const LEADER_TABS: { key: LeaderStat; label: string }[] = [
   { key: 'blk', label: '盖帽' },
 ];
 
+const PAGE_SIZE = 50;
+
 export function LeagueView({ api }: { api: GameApi }) {
   const l = api.league!;
   const me = l.teams[l.userTeamId];
   const [tab, setTab] = useState<'standings' | 'leaders' | 'trophy'>('standings');
   const [stat, setStat] = useState<LeaderStat>('pts');
-  // v2.5.0：数据榜的"常规赛 / 季后赛"切换
   const [statSeason, setStatSeason] = useState<'reg' | 'po'>('reg');
   const [detailTeam, setDetailTeam] = useState<number | null>(null);
   const [view, setView] = useState<{ p: Player; t: Team } | null>(null);
+  const [query, setQuery] = useState('');
+  const [posFilter, setPosFilter] = useState<Pos | 'ALL'>('ALL');
+  const [page, setPage] = useState(0);
+  const [showAll, setShowAll] = useState(false);
 
-  const s = standings(l);
+  const s = useMemo(() => standings(l), [l, l.day, l.results.length, l.playoffRounds.length]);
+
+  const poMode = statSeason === 'po';
+  const rawLeaders = useMemo(
+    () => (tab === 'leaders' ? leaders(l, stat, 0, poMode) : []),
+    [tab, l, stat, poMode, l.day, l.results.length, l.playoffRounds.length],
+  );
+  const teamByAbbr = useMemo(() => new Map(l.teams.map((t) => [t.abbr, t])), [l.teams]);
+
+  const filteredLeaders = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return rawLeaders.filter((r) => {
+      if (posFilter !== 'ALL' && r.player.pos !== posFilter) return false;
+      if (q && !r.player.name.toLowerCase().includes(q) && !r.teamAbbr.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [rawLeaders, posFilter, query]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredLeaders.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages - 1);
+  const visibleLeaders = showAll
+    ? filteredLeaders
+    : filteredLeaders.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
 
   const renderConf = (rows: ReturnType<typeof standings>['east'], conf: string) => (
     <div className="conf-col">
@@ -71,14 +98,24 @@ export function LeagueView({ api }: { api: GameApi }) {
     </div>
   );
 
-  // v2.5.0：数据榜分"常规赛 / 季后赛"，季后赛榜用独立统计（poGp/poStats）
-  const poMode = statSeason === 'po';
-  const ls = leaders(l, stat, 0, poMode); // v2.7.1：不设出场门槛，所有球员实时可见
   const leadersTable = (title: string) => (
     <div className="leaders-box">
-      {/* v2.6.3：榜单不再截断到 20 人——显示全部上榜球员，并标出总人数 */}
-      <div className="leaders-count">
-        共 {ls.length} 人上榜 · 按{title}排序
+      <div className="leaders-toolbar">
+        <input
+          className="filter-input"
+          type="text"
+          value={query}
+          onChange={(e) => { setQuery(e.target.value); setPage(0); }}
+          placeholder="搜索球员或球队…"
+        />
+        {(['ALL', 'PG', 'SG', 'SF', 'PF', 'C'] as const).map((k) => (
+          <button key={k} className={`chip-btn ${posFilter === k ? 'on' : ''}`} onClick={() => { setPosFilter(k); setPage(0); }}>
+            {k === 'ALL' ? '全部' : POS_CN[k]}
+          </button>
+        ))}
+        <span className="leaders-count">
+          共 {filteredLeaders.length} 人 · 按{title}排序
+        </span>
       </div>
       <div className="leaders-scroll">
         <table className="tbl leaders-tbl">
@@ -89,24 +126,47 @@ export function LeagueView({ api }: { api: GameApi }) {
             </tr>
           </thead>
           <tbody>
-        {ls.map((r, i) => (
-          <tr key={r.player.id} className={r.teamAbbr === me.abbr ? 'row-me' : ''}>
-            <td className="rank">{i + 1}</td>
-            <td className="pl">
-              <span className="pl-inner">
-                <PlayerFace p={r.player} size="xs" abbr={r.teamAbbr} />
-                <span>{r.player.name}</span>
-              </span>
-            </td>
-            <td><span className="team-cell"><TeamLogo abbr={r.teamAbbr} size="xs" />{r.teamAbbr}</span></td>
-            <td>{POS_CN[r.player.pos]}</td>
-            <td className="num">{poMode ? (r.player.poGp ?? 0) : r.player.gp}</td>
-            <td className="num hot">{r.value.toFixed(1)}</td>
-          </tr>
-        ))}
+            {visibleLeaders.map((r, i) => {
+              const tObj = teamByAbbr.get(r.teamAbbr) ?? me;
+              const rankNum = showAll ? i + 1 : safePage * PAGE_SIZE + i + 1;
+              return (
+                <tr
+                  key={r.player.id}
+                  className={`${r.teamAbbr === me.abbr ? 'row-me' : ''} clickable`}
+                  onClick={() => setView({ p: r.player, t: tObj })}
+                  title="点击查看球员详情"
+                >
+                  <td className="rank">{rankNum}</td>
+                  <td className="pl">
+                    <span className="pl-inner">
+                      <PlayerFace p={r.player} size="xs" abbr={r.teamAbbr} />
+                      <span>{r.player.name}</span>
+                    </span>
+                  </td>
+                  <td><span className="team-cell"><TeamLogo abbr={r.teamAbbr} size="xs" />{r.teamAbbr}</span></td>
+                  <td>{POS_CN[r.player.pos]}</td>
+                  <td className="num">{poMode ? (r.player.poGp ?? 0) : r.player.gp}</td>
+                  <td className="num hot">{r.value.toFixed(1)}</td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
+      {filteredLeaders.length > PAGE_SIZE && (
+        <div className="pager-bar">
+          {!showAll && (
+            <>
+              <button className="btn sm" disabled={safePage <= 0} onClick={() => setPage(safePage - 1)}>‹ 上一页</button>
+              <span className="dim">第 {safePage + 1} / {totalPages} 页</span>
+              <button className="btn sm" disabled={safePage >= totalPages - 1} onClick={() => setPage(safePage + 1)}>下一页 ›</button>
+            </>
+          )}
+          <button className="btn sm" onClick={() => setShowAll((v) => !v)}>
+            {showAll ? '分页显示' : `显示全部 (${filteredLeaders.length})`}
+          </button>
+        </div>
+      )}
     </div>
   );
 
@@ -124,23 +184,22 @@ export function LeagueView({ api }: { api: GameApi }) {
           {renderConf(s.west, 'west')}
         </div>
       ) : (
-        <TeamDetail l={l} teamId={detailTeam} onBack={() => setDetailTeam(null)} onView={(p, t) => setView({ p, t })} />
+        <TeamDetail l={l} standingsData={s} teamId={detailTeam} onBack={() => setDetailTeam(null)} onView={(p, t) => setView({ p, t })} />
       ))}
 
       {tab === 'leaders' && (
         <div className="leaders-wrap">
-          {/* v2.5.0：常规赛 / 季后赛数据分开（季后赛为独立统计） */}
           <div className="tabs small">
-            <button className={`tab ${statSeason === 'reg' ? 'on' : ''}`} onClick={() => setStatSeason('reg')}>
+            <button className={`tab ${statSeason === 'reg' ? 'on' : ''}`} onClick={() => { setStatSeason('reg'); setPage(0); }}>
               常规赛数据
             </button>
-            <button className={`tab ${statSeason === 'po' ? 'on' : ''}`} onClick={() => setStatSeason('po')}>
+            <button className={`tab ${statSeason === 'po' ? 'on' : ''}`} onClick={() => { setStatSeason('po'); setPage(0); }}>
               季后赛数据
             </button>
           </div>
           <div className="tabs small">
             {LEADER_TABS.map((t) => (
-              <button key={t.key} className={`tab ${stat === t.key ? 'on' : ''}`} onClick={() => setStat(t.key)}>
+              <button key={t.key} className={`tab ${stat === t.key ? 'on' : ''}`} onClick={() => { setStat(t.key); setPage(0); }}>
                 {t.label}
               </button>
             ))}
@@ -167,8 +226,8 @@ export function LeagueView({ api }: { api: GameApi }) {
                     <td className="num">第 {h.season} 季</td>
                     <td className="num">{h.year ?? 2025 + h.season}</td>
                     <td>{champion ? <span className="team-cell"><TeamLogo abbr={champion.abbr} size="xs" />{champion.abbr} {champion.name}</span> : '—'}{isMe ? ' 🏆(你)' : ''}</td>
-                    <td>{nameOfId(l, h.mvpId)}</td>
-                    <td>{nameOfId(l, h.finalsMvpId)}</td>
+                    <td>{h.mvpName ?? nameOfId(l, h.mvpId)}</td>
+                    <td>{h.finalsMvpName ?? nameOfId(l, h.finalsMvpId)}</td>
                   </tr>
                 );
               })}
@@ -185,18 +244,16 @@ export function LeagueView({ api }: { api: GameApi }) {
   );
 }
 
-// v2.0 球队详情：队徽 / 战绩 / 排名 / 薪资 / 风格 / 球员列表（含总评与场均，可点球员）
-function TeamDetail({ l, teamId, onBack, onView }: {
-  l: LeagueState; teamId: number; onBack: () => void; onView: (p: Player, t: Team) => void;
+function TeamDetail({ l, standingsData, teamId, onBack, onView }: {
+  l: LeagueState; standingsData: ReturnType<typeof standings>; teamId: number; onBack: () => void; onView: (p: Player, t: Team) => void;
 }) {
   const t = l.teams[teamId];
   if (!t) return null;
-  const s = standings(l);
-  const all = [...s.east, ...s.west];
+  const all = [...standingsData.east, ...standingsData.west];
   const row = all.find((r) => r.team.id === teamId);
   const style = TEAM_STYLES.find((x) => x.id === t.style);
   const coach = COACH_STYLES.find((x) => x.id === t.coachStyle);
-  const pay = payrollOf(t.players);
+  const pay = payrollOf(t);
   const strength = teamStrength(t.players);
   return (
     <div className="team-detail">
@@ -204,12 +261,12 @@ function TeamDetail({ l, teamId, onBack, onView }: {
         <button className="btn" onClick={onBack}>← 返回排名</button>
         <TeamLogo abbr={t.abbr} size="lg" />
         <div className="detail-title">
-          <div className="detail-name">{t.city} {t.name}（{t.en}）</div>
+          <div className="detail-name">{t.city} {t.name}</div>
           <div className="detail-meta">
             排名 第{row?.rank} 名 · 战绩 {t.win}-{t.loss}（{((t.win / Math.max(1, t.win + t.loss)) * 100).toFixed(1)}%） · 战力 {strength}
           </div>
           <div className="detail-meta">
-            工资单 {money(pay)} · 剩余空间 {money(Math.max(0, 15400 - pay))}
+            工资单 {money(pay)} · 剩余空间 {money(Math.max(0, SALARY_CAP - pay))}
             {style && <span className="meta-chip">{style.icon} {style.name}</span>}
             {coach && <span className="meta-chip">{coach.icon} 执教：{coach.name}</span>}
           </div>
@@ -220,7 +277,7 @@ function TeamDetail({ l, teamId, onBack, onView }: {
           const list = t.players.filter((p) => p.pos === pos);
           return (
             <div className="pos-col" key={pos}>
-              <div className="pos-head">{POS_CN[pos]} <span className="dim">({pos} ×{list.length})</span></div>
+              <div className="pos-head">{POS_CN[pos]} <span className="dim">({list.length}人)</span></div>
               {list.map((p, i) => (
                 <div className={`roster-card ${i === 0 ? 'starter' : ''}`} key={p.id} onClick={() => onView(p, t)} title="点击查看球员信息">
                   <div className="rc-left">
@@ -244,7 +301,6 @@ function TeamDetail({ l, teamId, onBack, onView }: {
   );
 }
 
-// 全联盟 + 自由市场找球员名
 function nameOfId(l: LeagueState, pid?: number): string {
   if (pid == null) return '—';
   for (const t of l.teams) {

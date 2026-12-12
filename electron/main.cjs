@@ -35,13 +35,20 @@ const _cleanupSystemDriveDirs = () => {
     try { rmSync(join(t, '%SystemDrive%'), { recursive: true, force: true }); } catch { /* 删不掉就算了 */ }
   }
 };
-const _cleanupTimer = setInterval(_cleanupSystemDriveDirs, 3000);
+const _cleanupTimer = setTimeout(_cleanupSystemDriveDirs, 5000);
 if (_cleanupTimer.unref) _cleanupTimer.unref();
 process.on('exit', _cleanupSystemDriveDirs);
 
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
+
+process.on('uncaughtException', (err) => {
+  console.error('[nba-manager] uncaughtException:', err);
+});
+process.on('unhandledRejection', (err) => {
+  console.error('[nba-manager] unhandledRejection:', err);
+});
 
 // ---------- 渲染器沙箱开关（⚠️ 历史遗留；真正生效的落点在打包壳，不要以为写在这里就够了）----------
 // v1.0.1 起这里有两行 appendSwitch，当时的注释**误以为**这样就已经关掉沙箱。2026-09-26 实测推翻：
@@ -80,14 +87,8 @@ try {
 }
 
 // ---------- 单实例锁：避免开两个窗口写同一个存档 ----------
-// ⚠️ 这里**绝对不能** process.exit()：在受限环境（沙箱 / 权限策略 / 驱动）下
-//   requestSingleInstanceLock() 可能直接返回 false，一旦 exit 就永远起不来（无窗口、无报错）。
-//   正确做法：只 quit()，并在下面的 whenReady 里用 gotLock 挡住建窗（避免"黑屏窗口"）。
-// ⚠️ 单实例锁只是"防多开写坏存档"，**失败时绝对不能退出程序**：
-//   在受限权限 / 企业安全策略 / 沙箱环境下 requestSingleInstanceLock() 会直接返回 false，
-//   一旦在这里 quit，用户看到的就是"双击毫无反应，只有管理员运行才能打开"（v1.0.1 实测症状）。
-//   所以锁不可用时退化为"允许开多个窗口"，优先保证游戏能启动。
-//   需要临时跳过多开保护：设环境变量 NBA_SKIP_SINGLE_INSTANCE=1。
+// 单实例锁失败时不退出程序，退化为允许多开，优先保证在受限权限下能正常启动；
+// 需要跳过多开保护时可设环境变量 NBA_SKIP_SINGLE_INSTANCE=1。
 const gotLock = process.env.NBA_SKIP_SINGLE_INSTANCE === '1' ? true : app.requestSingleInstanceLock();
 if (gotLock) {
   app.on('second-instance', () => {
@@ -105,8 +106,10 @@ if (gotLock) {
 // v1.1.1：应用图标（打包 extraResources 复制到 resources/icon.png）→ 窗口/任务栏图标与 exe 文件图标一致
 function appIcon() {
   try {
-    const cand = path.join(path.dirname(process.execPath), 'resources', 'icon.png');
-    return fs.existsSync(cand) ? cand : undefined;
+    const prod = path.join(path.dirname(process.execPath), 'resources', 'icon.png');
+    if (fs.existsSync(prod)) return prod;
+    const dev = path.join(__dirname, '..', 'build', 'icon.png');
+    return fs.existsSync(dev) ? dev : undefined;
   } catch { return undefined; }
 }
 
@@ -129,6 +132,21 @@ function createWindow() {
   });
   win.setMenuBarVisibility(false);
 
+  // 安全拦截：禁止外部导航与弹窗
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (e, url) => {
+    const devUrl = process.env.VITE_DEV_SERVER_URL;
+    if (devUrl && url.startsWith(devUrl)) return;
+    if (url.startsWith('file://')) return;
+    e.preventDefault();
+  });
+  win.webContents.on('render-process-gone', (_e, details) => {
+    console.error('[nba-manager] render-process-gone:', details);
+  });
+  win.webContents.on('did-fail-load', (_e, code, desc) => {
+    console.error('[nba-manager] did-fail-load:', code, desc);
+  });
+
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
     win.loadURL(devUrl);
@@ -139,6 +157,9 @@ function createWindow() {
 }
 
 // ---------- 存档目录：%APPDATA%/NBA经理/saves ----------
+const MAX_SAVE_BYTES = 50 * 1024 * 1024;
+const WIN_RESERVED = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
 function savesDir() {
   const dir = path.join(app.getPath('userData'), 'saves');
   fs.mkdirSync(dir, { recursive: true });
@@ -146,58 +167,163 @@ function savesDir() {
 }
 
 function safeName(name) {
-  const n = String(name || '').replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+|\.+$/g, '').trim();
-  return n || 'slot';
+  let n = String(name || '').replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+|\.+$/g, '').trim();
+  if (!n || WIN_RESERVED.test(n)) n = 'slot_' + (n || '1');
+  return n;
 }
 
-ipcMain.handle('save:write', (e, name, data) => {
-  const file = path.join(savesDir(), safeName(name) + '.json');
-  const tmp = `${file}.tmp.${process.pid}`;
+function extractMeta(name, data) {
   try {
-    fs.writeFileSync(tmp, JSON.stringify(data), 'utf-8');
-    fs.renameSync(tmp, file);
+    const l = data && data.league;
+    if (!l || !Array.isArray(l.teams)) return null;
+    const t = l.teams[l.userTeamId];
+    if (!t) return null;
+    return {
+      name,
+      teamId: t.id,
+      teamName: `${t.city} ${t.name}`,
+      teamAbbr: t.abbr,
+      season: l.season,
+      year: l.year,
+      win: t.win,
+      loss: t.loss,
+      day: l.day,
+      offseason: Boolean(l.offseason),
+      updatedAt: data.updatedAt || Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeAtomicSync(targetFile, contentStr) {
+  const tmp = `${targetFile}.tmp.${process.pid}.${Date.now()}`;
+  let fd = -1;
+  try {
+    fd = fs.openSync(tmp, 'w');
+    fs.writeSync(fd, contentStr, null, 'utf-8');
+    fs.fsyncSync(fd);
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+  if (fs.existsSync(targetFile)) {
+    try { fs.copyFileSync(targetFile, targetFile + '.bak'); } catch { /* ignore */ }
+  }
+  let lastErr = null;
+  for (let i = 0; i < 4; i++) {
+    try {
+      fs.renameSync(tmp, targetFile);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = err && err.code;
+      if (code !== 'EPERM' && code !== 'EBUSY') break;
+    }
+  }
+  try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+  throw lastErr || new Error('rename failed');
+}
+
+function writeSaveAtomic(name, data) {
+  const safe = safeName(name);
+  const file = path.join(savesDir(), safe + '.json');
+  try {
+    const json = JSON.stringify(data);
+    if (Buffer.byteLength(json, 'utf-8') > MAX_SAVE_BYTES) {
+      return { ok: false, error: '存档数据过大（超过 50MB 上限）' };
+    }
+    writeAtomicSync(file, json);
+    const meta = extractMeta(safe, data);
+    if (meta) {
+      try { fs.writeFileSync(file + '.meta.json', JSON.stringify(meta), 'utf-8'); } catch { /* ignore */ }
+    }
     return { ok: true, file };
   } catch (err) {
-    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+ipcMain.handle('save:write', (_e, name, data) => writeSaveAtomic(name, data));
+ipcMain.on('save:write-sync', (e, name, data) => {
+  e.returnValue = writeSaveAtomic(name, data);
+});
+
+ipcMain.handle('save:list', () => {
+  try {
+    const dir = savesDir();
+    const out = [];
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith('.json') || f.endsWith('.meta.json')) continue;
+      const full = path.join(dir, f);
+      try {
+        const st = fs.statSync(full);
+        let meta = undefined;
+        const metaFile = full + '.meta.json';
+        if (fs.existsSync(metaFile)) {
+          try { meta = JSON.parse(fs.readFileSync(metaFile, 'utf-8')); } catch { /* ignore */ }
+        }
+        out.push({ name: f.replace(/\.json$/, ''), mtime: st.mtimeMs, size: st.size, meta });
+      } catch { /* ignore */ }
+    }
+    out.sort((a, b) => b.mtime - a.mtime);
+    return out;
+  } catch {
+    return [];
+  }
+});
+
+ipcMain.handle('save:read', (_e, name) => {
+  const file = path.join(savesDir(), safeName(name) + '.json');
+  const bak = file + '.bak';
+  const hasMain = fs.existsSync(file);
+  const hasBak = fs.existsSync(bak);
+  if (!hasMain && !hasBak) return { ok: false, error: '存档不存在' };
+  if (hasMain) {
+    try {
+      return { ok: true, data: JSON.parse(fs.readFileSync(file, 'utf-8')) };
+    } catch {
+      // 主存档损坏，自动尝试上一份备份
+    }
+  }
+  if (hasBak) {
+    try {
+      const data = JSON.parse(fs.readFileSync(bak, 'utf-8'));
+      return { ok: true, data, recovered: true };
+    } catch { /* ignore */ }
+  }
+  return { ok: false, error: '存档文件已损坏且无法从备份恢复' };
+});
+
+ipcMain.handle('save:remove', (_e, name) => {
+  try {
+    const file = path.join(savesDir(), safeName(name) + '.json');
+    for (const target of [file, file + '.bak', file + '.meta.json']) {
+      if (fs.existsSync(target)) fs.unlinkSync(target);
+    }
+    return { ok: true };
+  } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 });
 
-ipcMain.handle('save:list', () => {
-  const dir = savesDir();
-  const out = [];
-  for (const f of fs.readdirSync(dir)) {
-    if (f.endsWith('.json')) {
-      const full = path.join(dir, f);
-      try {
-        const st = fs.statSync(full);
-        out.push({ name: f.replace(/\.json$/, ''), mtime: st.mtimeMs, size: st.size });
-      } catch { /* ignore */ }
-    }
-  }
-  out.sort((a, b) => b.mtime - a.mtime);
-  return out;
-});
-
-ipcMain.handle('save:read', (e, name) => {
-  const file = path.join(savesDir(), safeName(name) + '.json');
-  if (!fs.existsSync(file)) return { ok: false, error: '存档不存在' };
-  try {
-    return { ok: true, data: JSON.parse(fs.readFileSync(file, 'utf-8')) };
-  } catch (err) {
-    return { ok: false, error: '存档损坏: ' + err.message };
-  }
-});
-
-ipcMain.handle('save:remove', (e, name) => {
-  const file = path.join(savesDir(), safeName(name) + '.json');
-  if (fs.existsSync(file)) fs.unlinkSync(file);
-  return { ok: true };
-});
-
 // ---------- 启动 ----------
 app.whenReady().then(() => {
-  // 注意：这里**不能**用 gotLock 挡住建窗——锁在受限环境下会失败，但窗口必须照建
+  _cleanupSystemDriveDirs();
+  // 生产环境注入严格 CSP（不影响 Vite dev HMR）
+  if (!process.env.VITE_DEV_SERVER_URL) {
+    session.defaultSession.webRequest.onHeadersReceived((details, cb) => {
+      cb({
+        responseHeaders: {
+          ...details.responseHeaders,
+          'Content-Security-Policy': [
+            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self';"
+          ]
+        }
+      });
+    });
+  }
   createWindow();
   // 自测模式：验证主进程链路后自动退出（构建验证用）
   if (process.env.DSH_AUTOQUIT_MS) {

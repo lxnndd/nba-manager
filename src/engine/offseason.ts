@@ -8,12 +8,20 @@
 //   → simulateOffseasonAI(各队补缺) → simulateAIOffseasonTrades(重建/争冠队互市)
 //   → finishOffseason(裁至 15、重置、开新赛季)。
 import type { LeagueState, Player, Pos, Team, Skills18, DraftPick } from './types';
-import { playoffChampion, sortRoster, applyTrade, evaluateTrade, tradeValue, pickValue, pickLabel, tryAITradeOfferToUser, lotteryDraw, rookieScaleSalary, SALARY_CAP, TAX_LINE, HARD_CAP, ROSTER_MAX } from './league';
-import { genPlayer, genRookie, genFreeAgent, genDraftClass, realFaPlayer, makeSchedule, resetSeasonStats, salaryFor, STYLE_IDS, COACH_STYLE_IDS, SKILL_KEYS, SKILLS_OFFSET, calcOvr, rollPickPool, syncAttrsFromSkills, assignTags } from './gen';
-import { POS_ORDER } from './data';
+import { playoffChampion, sortRoster, applyTrade, evaluateTrade, tradeValue, pickValue, pickLabel, tryAITradeOfferToUser, lotteryDraw, rookieScaleSalary, SALARY_CAP, TAX_LINE, HARD_CAP, ROSTER_MAX, payrollOf, aiSellerAccepts } from './league';
+import { genFreeAgent, genDraftClass, realFaPlayer, makeSchedule, resetSeasonStats, salaryFor, STYLE_IDS, COACH_STYLE_IDS, SKILL_KEYS, rollPickPool, syncAttrsFromSkills, assignTags } from './gen';
 import { REAL_FA } from './realRoster';
 import { clamp, mulberry32, pick, randInt, shuffle, type Rng } from './rng';
-import { computeSeasonAwards, computeFinalsMVP } from './awards';
+import { computeSeasonAwards, computeFinalsMVP, addPlayerAward } from './awards';
+import { pushNews } from './events';
+
+export { payrollOf };
+
+function trimFreeAgents(l: LeagueState, cap = 120): void {
+  if (l.freeAgents.length <= cap) return;
+  l.freeAgents.sort((a, b) => (b.ovr + (b.age <= 25 ? 6 : 0)) - (a.ovr + (a.age <= 25 ? 6 : 0)));
+  l.freeAgents = l.freeAgents.slice(0, cap);
+}
 
 // 简化劳资（v0.3.1 升级版；与真实 NBA 的差距在"使用说明.txt"中声明）：
 //  - 工资帽 SALARY_CAP = 15400 万（≈1.54 亿）；帽下自由签
@@ -24,11 +32,7 @@ export const MIN_SALARY = 300;     // 底薪上限：超帽/超税线球队补�
 export const MID_LEVEL = 1300;     // 中产特例上限：每休赛期可用 1 次（仅 ≤奢侈税线球队）
 
 // ---------- 工具 ----------
-export function payrollOf(t: Team): number {
-  return t.players.reduce((s, p) => s + (p.salary || 0), 0);
-}
-
-// 球员市场要价（万美元/年）：能力薪资本位 × 0.8，年轻高潜（7-10星）上浮、老将下浮
+// 球员市场要价（万美元/年）：能力薪资本位 × 0.8，年轻高潜上浮、老将下浮
 export function askFor(p: Player): number {
   let ask = salaryFor(p.ovr) * 0.8;
   if (p.age <= 24 && p.potential >= 7) ask *= 1 + (p.potential - 6) * 0.04;
@@ -65,33 +69,44 @@ function chargeSign(l: LeagueState, t: Team, salary: number): boolean {
   return false;
 }
 
-// ---------- v2.0 成长加点（点数制：潜力星 × 成长阶段 × 出场时间系数） ----------
-// 规则（用户指定）：18-25 黄金期 ×3 / 26-29 稳步期 ×2；出场时间 10 分钟为基准系数 1：
-//   <5min→0.8、5-10→0.9、10-15→1、15-20→1.1、20-25→1.2、25+→1.3。
-// 30+ 不再加点（老将每季衰减：30-32 -2 / 33-35 -4 / >35 -6 点，均匀从技能里扣）。
-// 点数由玩家休赛期手动分配（用户队）或引擎自动分配（AI 队/兜底）；1 点 = 某项技能 +1。
+// ---------- 成长与老化曲线（控制多赛季总评通胀） ----------
 export function timeCoefOf(p: Player): number {
   const g = Math.max(1, p.gp);
   const mpg = p.stats.min / g;
-  if (mpg < 5) return 0.8;
-  if (mpg < 10) return 0.9;
-  if (mpg < 15) return 1;
-  if (mpg < 20) return 1.1;
-  if (mpg < 25) return 1.2;
-  return 1.3;
+  if (mpg < 5) return 0.4;
+  if (mpg < 10) return 0.65;
+  if (mpg < 15) return 0.85;
+  if (mpg < 20) return 1.0;
+  if (mpg < 25) return 1.1;
+  return 1.2;
 }
 
-export function growthPointsFor(p: Player): number {
-  if (p.age >= 30) return 0; // 老将不加点（衰减见 agingPenaltyOf）
-  const stage = p.age <= 25 ? 3 : 2;
-  return Math.round(p.potential * stage * timeCoefOf(p));
+export function potCeiling(pot: number): number {
+  if (pot >= 10) return 97;
+  if (pot === 9) return 93;
+  if (pot === 8) return 89;
+  if (pot === 7) return 84;
+  if (pot === 6) return 79;
+  return Math.min(78, Math.round(58 + pot * 3.4));
+}
+
+export function growthPointsFor(p: Player, style?: string | null): number {
+  if (p.age >= 29) return 0; // 29+ 不再成长（30+ 进老化）
+  const headroom = potCeiling(p.potential) - p.ovr;
+  if (headroom <= 0) return 0;
+  const stage = p.age <= 24 ? 2.0 : 1.05;
+  const youthBoost = style === 'youth' && p.age <= 25 ? 1.2 : 1;
+  const potCurve = p.potential >= 9 ? 1.45 : p.potential === 8 ? 1.15 : p.potential <= 6 ? 0.65 : 0.9;
+  const headFactor = clamp(headroom / 9, 0.25, 1.35);
+  return Math.max(1, Math.round(p.potential * stage * timeCoefOf(p) * youthBoost * potCurve * headFactor));
 }
 
 export function agingPenaltyOf(p: Player): number {
   if (p.age <= 29) return 0;
-  if (p.age <= 32) return 2;
-  if (p.age <= 35) return 4;
-  return 6;
+  if (p.age <= 31) return 4;
+  if (p.age <= 33) return 9;
+  if (p.age <= 35) return 15;
+  return 22;
 }
 
 // 技能变化 → 总评、实战七维属性与风格标签同步重算（基准增量制）
@@ -108,26 +123,27 @@ export function spendPoint(p: Player, key: keyof Skills18, delta: 1 | -1): void 
   recalcOvr(p);
 }
 
-// AI 自动分配（v2.1 规则）：优先加到"突出的能力"（当前最高的技能），单项不超过 90；
-// 若所有技能都已 ≥90，剩余点数直接清零（规则：不超过 90）。
+// AI 自动分配（v2.1 规则）：优先加到"突出的能力"，上限随潜力星级动态封顶，且不超过潜力总评上限
 export function autoDistribute(rng: Rng, p: Player): void {
-  void rng; // 新规则不需要随机（确定性：永远加当前最高且 <90 的技能）
+  void rng; // 新规则不需要随机（确定性：永远加当前最高且 <skillCap 的技能）
+  const skillCap = p.potential >= 10 ? 97 : p.potential >= 9 ? 95 : p.potential >= 8 ? 92 : 89;
+  const ovrCap = potCeiling(p.potential);
   let guard = 0;
-  while (p.points > 0 && guard++ < 2000) {
+  while (p.points > 0 && p.ovr < ovrCap && guard++ < 2000) {
     let best: keyof Skills18 | null = null;
     for (const k of SKILL_KEYS) {
-      if (p.skills[k] >= 90) continue;
+      if (p.skills[k] >= skillCap) continue;
       if (best == null || p.skills[k] > p.skills[best]) best = k;
     }
-    if (best == null) break; // 全部 ≥90 → 停止
+    if (best == null) break;
     p.skills[best] = clamp(p.skills[best] + 1, 25, 99);
     p.points--;
     recalcOvr(p);
   }
-  if (p.points > 0) p.points = 0; // 兑现不出来时清零（规则：不超过 90）
+  if (p.points > 0) p.points = 0; // 兑现不出来或已达潜力上限时清零
 }
 
-// ---------- 老化（v2.0 点数制：发点由 beginOffseason 做；此函数只做年龄/经验增长与衰减） ----------
+// ---------- 老化（年龄/经验增长、技能与体能衰减） ----------
 export function agePlayer(rng: Rng, p: Player, style?: string | null): void {
   p.age++;
   p.exp++;
@@ -138,6 +154,14 @@ export function agePlayer(rng: Rng, p: Player, style?: string | null): void {
     for (let i = 0; i < dec; i++) {
       const k = SKILL_KEYS[Math.floor(rng() * SKILL_KEYS.length)];
       p.skills[k] = clamp(p.skills[k] - 1, 25, 99);
+    }
+    if (p.age >= 31 && p.body) {
+      const bodyDecayKeys: (keyof Player['body'])[] = ['speed', 'vertical', 'agility', 'stamina', 'durability'];
+      for (const bk of bodyDecayKeys) {
+        if (rng() < (p.age >= 35 ? 0.8 : 0.5)) {
+          p.body[bk] = clamp(p.body[bk] - (p.age >= 35 ? 2 : 1), 35, 99);
+        }
+      }
     }
     recalcOvr(p);
   }
@@ -155,8 +179,7 @@ function hasAllPositions(players: Player[]): boolean {
 }
 
 function addNews(l: LeagueState, s: string) {
-  l.news.push(s);
-  if (l.news.length > 90) l.news.splice(0, l.news.length - 90); // 防膨胀
+  pushNews(l, s);
 }
 
 // 球员离开球队时的去向：年轻或还有战力的回自由市场，否则直接离开联盟（防市场积压）
@@ -189,17 +212,29 @@ export function beginOffseason(l: LeagueState): void {
   const champ = playoffChampion(l);
   const awards = l.awards;
   const fmvp = computeFinalsMVP(l);
+  if (champ != null && l.teams[champ]) {
+    for (const p of l.teams[champ].players) addPlayerAward(p, `S${l.season} 总冠军`);
+    if (fmvp) addPlayerAward(l.teams[champ].players.find((p) => p.id === fmvp.playerId), `S${l.season} FMVP`);
+  }
+  const mvpT = awards?.mvp ? l.teams[awards.mvp.teamId] : null;
+  const mvpP = mvpT && awards?.mvp ? mvpT.players.find((p) => p.id === awards.mvp!.playerId) : null;
+  const fmT = fmvp ? l.teams[fmvp.teamId] : null;
+  const fmP = fmT && fmvp ? fmT.players.find((p) => p.id === fmvp.playerId) : null;
   l.history.push({
     season: l.season,
     year: l.year,
     championId: champ ?? -1,
     mvpId: awards?.mvp?.playerId,
     finalsMvpId: fmvp?.playerId,
+    mvpName: mvpP && mvpT ? `${mvpP.name}（${mvpT.abbr}）` : undefined,
+    finalsMvpName: fmP && fmT ? `${fmP.name}（${fmT.abbr}）` : undefined,
   });
 
   const rng = mulberry32(l.seed + l.season * 77777 + 13); // 沿用 v0.1 休赛期种子点（复现性）
-  // v2.0 每赛季风格归零重选：AI 队球队风格（二选一）+ 执教风格（三选一）重新随机
+  // v2.0 每赛季风格归零重选：AI 队球队风格（二选一）+ 执教风格（三选一）重新随机；全联盟纪律/化学温和向中值回弹
   for (const team of l.teams) {
+    team.chemistry = clamp(Math.round(team.chemistry + (55 - team.chemistry) * 0.25), 0, 100);
+    team.discipline = clamp(Math.round(team.discipline + (55 - team.discipline) * 0.25), 0, 100);
     if (team.id !== l.userTeamId) {
       team.style = pick(rng, STYLE_IDS);
       team.coachStyle = pick(rng, COACH_STYLE_IDS);
@@ -212,8 +247,8 @@ export function beginOffseason(l: LeagueState): void {
   const retiring: { teamId: number; p: Player }[] = [];
   for (const team of l.teams) {
     for (const p of team.players) {
-      // v2.0 发点：按"上赛季出场时间系数 × 潜力星 × 成长阶段"计算（30+ 无加点）
-      p.points += growthPointsFor(p);
+      // 传入 team.style，使"青春风暴"25 岁以下成长加成实际生效
+      p.points += growthPointsFor(p, team.style);
       ageOne(p, team.style);
       if (retireOf(p)) retiring.push({ teamId: team.id, p });
     }
@@ -249,32 +284,45 @@ export function beginOffseason(l: LeagueState): void {
   }
   l.freeAgents = faLeft;
 
-  // ---------- v2.5.0：合同到期处理（用户要求"合同年份随赛季变化"）----------
-  //   合同年递减到 0 = 到期：按安全阀放走最弱的几名（进入自由市场），其余自动续约。
-  //   安全阀（避免名单被打空）：每队 ≥13 人、每个位置 ≥1 人、每队最多放走 3 人。
+  // ---------- 合同到期处理（AI 自动；用户队进入待决策列表 userExpiring）----------
   const released: Player[] = [];
+  l.userExpiring = [];
   for (const team of l.teams) {
     const due = team.players.filter((p) => p.contractYears <= 0);
     if (!due.length) continue;
+    if (team.id === l.userTeamId) {
+      for (const p of due) {
+        p.salary = askFor(p);
+        p.contractYears = p.age >= 32 ? 1 : p.age >= 29 ? 2 : 3;
+        l.userExpiring.push(p);
+      }
+      team.players = team.players.filter((p) => p.contractYears > 0 && !due.includes(p));
+      addNews(l, `📄 我队共有 ${due.length} 名球员合同到期，请在休赛期决定续约或放走。`);
+      continue;
+    }
     const posRem: Record<Pos, number> = { PG: 0, SG: 0, SF: 0, PF: 0, C: 0 };
     for (const p of team.players) posRem[p.pos]++;
-    const allowed = Math.max(0, Math.min(3, team.players.length - 13));
+    const overTaxNow = payrollOf(team) > TAX_LINE;
+    const allowed = Math.max(0, Math.min(overTaxNow ? 5 : 3, team.players.length - 13));
     const relIds = new Set<number>();
     for (const p of [...due].sort((a, b) => a.ovr - b.ovr)) {
       if (relIds.size >= allowed) break;
-      if (posRem[p.pos] <= 1) continue; // 动态保底：该位置至少留 1 人（防止同位置两人同时到期全放走）
+      if (posRem[p.pos] <= 1) continue; // 动态保底：该位置至少留 1 人
       posRem[p.pos]--;
       relIds.add(p.id);
     }
     for (const p of due) {
+      if (!relIds.has(p.id) && overTaxNow && p.ovr < 82 && team.players.length - relIds.size > 13 && posRem[p.pos] > 1) {
+        posRem[p.pos]--;
+        relIds.add(p.id);
+      }
       if (relIds.has(p.id)) {
         p.salary = 0;
         released.push(p);
         addNews(l, `📄 ${p.name}（${team.name} · ${p.pos} · OVR ${p.ovr}）合同到期未续约，进入自由市场。`);
       } else {
-        // 自动续约：老将 1 年、29-31 岁 2 年、其余 3 年，年薪按市场价重签
         p.contractYears = p.age >= 32 ? 1 : p.age >= 29 ? 2 : 3;
-        p.salary = salaryFor(p.ovr);
+        p.salary = p.age >= 32 || payrollOf(team) > TAX_LINE ? askFor(p) : salaryFor(p.ovr);
       }
     }
     if (relIds.size) team.players = team.players.filter((p) => !relIds.has(p.id));
@@ -345,6 +393,9 @@ export function beginOffseason(l: LeagueState): void {
     }
   }
 
+  // 限制自由市场上限 ≤ 120 人（淘汰低价值老将，防止多赛季存档无限膨胀）
+  trimFreeAgents(l, 120);
+
   l.offseason = true;
   l.offseasonStep = 1;
   l.midUsed = l.teams.map(() => false); // 中产特例每休赛期一次
@@ -362,6 +413,59 @@ export function beginOffseason(l: LeagueState): void {
     for (const p of team.players) if (p.points > 0) autoDistribute(rng, p);
   }
   for (const p of l.freeAgents) if (p.points > 0) autoDistribute(rng, p);
+}
+
+// ---------- 用户队到期合同决策 ----------
+export function resolveUserExpiring(
+  l: LeagueState, pid: number, resign: boolean, years?: number, salary?: number
+): { ok: boolean; note: string } {
+  const list = l.userExpiring ?? [];
+  const idx = list.findIndex((p) => p.id === pid);
+  if (idx < 0) return { ok: false, note: '该到期球员已处理' };
+  const me = l.teams[l.userTeamId];
+  if (!me) return { ok: false, note: '球队不存在' };
+  const p = list[idx];
+  if (resign) {
+    if (me.players.length >= ROSTER_MAX) return { ok: false, note: `名单已满 ${ROSTER_MAX} 人，请先裁人或放走部分到期球员` };
+    const y = clamp(years ?? p.contractYears ?? 2, 1, 4);
+    const sal = clamp(salary ?? p.salary ?? askFor(p), 250, 4200);
+    p.contractYears = y;
+    p.salary = sal;
+    list.splice(idx, 1);
+    me.players.push(p);
+    sortRoster(me);
+    addNews(l, `📝 续约成功：${p.name} 以 ${y} 年合同留队（年薪 ${money(sal)}）。`);
+    return { ok: true, note: `已续约 ${p.name}` };
+  }
+  list.splice(idx, 1);
+  p.salary = 0;
+  p.contractYears = 0;
+  l.freeAgents = [...l.freeAgents, p];
+  addNews(l, `📄 ${p.name}（${p.pos} · OVR ${p.ovr}）到期离队，进入自由市场。`);
+  return { ok: true, note: `${p.name} 已进入自由市场` };
+}
+
+export function resolveAllUserExpiring(l: LeagueState, mode: 'auto' | 'resignAll' = 'auto'): void {
+  const list = l.userExpiring ?? [];
+  if (!list.length) return;
+  const me = l.teams[l.userTeamId];
+  if (!me) { l.userExpiring = []; return; }
+  if (mode === 'resignAll') {
+    for (const p of [...list]) {
+      const r = resolveUserExpiring(l, p.id, me.players.length < ROSTER_MAX);
+      if (!r.ok) resolveUserExpiring(l, p.id, false);
+    }
+    return;
+  }
+  // 自动安全续约：确保 ≥13 人且五位置不缺，仅放走超出需求的最弱球员
+  const posCount = (pos: Pos) => me.players.filter((q) => q.pos === pos).length;
+  const sorted = [...list].sort((a, b) => b.ovr - a.ovr);
+  for (const p of sorted) {
+    const needPos = posCount(p.pos) === 0;
+    const needSize = me.players.length < 13;
+    const goodKeep = me.players.length < ROSTER_MAX && (p.ovr >= 74 || (p.age <= 24 && p.potential >= 6));
+    resolveUserExpiring(l, p.id, needPos || needSize || goodKeep);
+  }
 }
 
 // ---------- v2.1 选秀大会（休赛期可操作）：签序状态机 ----------
@@ -424,14 +528,26 @@ function assignRookie(l: LeagueState, team: Team, rookie: Player): void {
   sortRoster(team);
 }
 
-// AI 代选：签序下一个签 → 池中剩余最高 OVR 新秀（若下一签属于用户则跳过，返回 false）
-export function draftPickAuto(l: LeagueState): boolean {  const d = l.draft;
+// AI 代选：综合即战力 + 潜力星级 + 年龄 + 位置需求评分（不再纯按 ovr 贪心）
+function pickBestRookieForTeam(pool: Player[], team: Team): Player | undefined {
+  if (!pool.length) return undefined;
+  const posCnt: Record<Pos, number> = { PG: 0, SG: 0, SF: 0, PF: 0, C: 0 };
+  for (const q of team.players) posCnt[q.pos]++;
+  const score = (r: Player) => {
+    const need = posCnt[r.pos] === 0 ? 5 : posCnt[r.pos] === 1 ? 2 : 0;
+    return r.ovr * 0.72 + r.potential * 2.2 + (22 - r.age) * 0.8 + need;
+  };
+  return [...pool].sort((a, b) => score(b) - score(a))[0];
+}
+
+export function draftPickAuto(l: LeagueState): boolean {
+  const d = l.draft;
   if (!d || d.next >= d.order.length) return false;
   if (d.order[d.next].o === l.userTeamId) return false; // 轮到玩家：等玩家选
   const pick = d.order[d.next];
   const team = l.teams[pick.o];
   if (!team) { d.next++; return true; }
-  const best = [...d.class].sort((a, b) => b.ovr - a.ovr)[0];
+  const best = pickBestRookieForTeam(d.class, team);
   if (!best) { d.next++; return true; }
   const pickNo = d.next + 1;
   addNews(l, `🎓 第 ${pickNo} 顺位（${team.name}${team.abbr !== l.teams[pick.f]?.abbr ? ` · ${l.teams[pick.f].abbr} 的签` : ''}）：选中 ${best.name}（${best.pos} · OVR ${best.ovr}${best.nation !== '美国' ? ` · ${best.nation}` : ''}）`);
@@ -468,27 +584,23 @@ export function draftPickUser(l: LeagueState, rookieId: number): boolean {
 
 // 收尾：剩余签全部 AI 代选；落选秀（池中剩余）进自由市场；l.draft 置 null
 export function draftComplete(l: LeagueState): void {
+  // 若玩家尚未处理到期合同，先安全结算（保证测试与直接进下一步不卡死）
+  if (l.userExpiring?.length) resolveAllUserExpiring(l, 'auto');
   const d = l.draft;
   if (!d) return;
   let guard = 0;
   while (d.next < d.order.length && guard++ < 200) {
-    // ⚠️ v2.3.0 修复：此前 draftPickAuto 遇到"用户持有的签"返回 false 就直接 break，
-    // 导致「自动完成全部选秀」在轮到玩家签时提前收工——剩余签位全部变成落选秀
-    // （实测一届只签下 37 人、43 人莫名落选）。现在用户签改为在循环内直接代选。
     if (d.order[d.next].o === l.userTeamId) {
       const pick = d.order[d.next];
       const team = l.teams[pick.o] ?? l.teams[l.userTeamId];
-      const best = [...d.class].sort((a, b) => b.ovr - a.ovr)[0];
+      const best = pickBestRookieForTeam(d.class, team);
       if (!best) { d.next++; continue; }
       addNews(l, `🎓 第 ${d.next + 1} 顺位（${team.name}）：代选 ${best.name}（OVR ${best.ovr}）`);
       assignRookie(l, team, best);
       continue;
     }
-    if (!draftPickAuto(l)) break; // AI 签（异常态兜底：无法推进时退出）
+    if (!draftPickAuto(l)) break;
   }
-  // 落选秀（池中剩余）→ 自由市场（报部分，防刷屏）
-  // v2.4.0：改为替换新数组——push 就地修改不会改变引用，UI 的 useMemo 依赖不会失效，
-  // 玩家会以为"落选秀没进自由市场"（实际进了但列表不刷新）
   const leftovers = [...d.class];
   let reported = 0;
   const added: Player[] = [];
@@ -505,9 +617,10 @@ export function draftComplete(l: LeagueState): void {
   }
   if (added.length) l.freeAgents = [...l.freeAgents, ...added];
   addNews(l, `📋 本届选秀共 80 人：${d.picked.length} 人获签，${leftovers.length} 名落选秀进入自由市场。`);
-  // v2.3：本届（year）的签已用完 → 移出选秀权池（滚动窗口在 finishOffseason 补齐最远年份）
+  // 本届签已移出池 → 清空旧报价以防选秀权下标错位
   const used = d.year;
   l.draftPool = l.draftPool.filter((pk) => pk.year > used);
+  l.tradeOffers = [];
   l.draft = null;
   for (const team of l.teams) sortRoster(team);
 }
@@ -530,6 +643,14 @@ export interface FaResult {
   note: string;
 }
 
+function effectiveAskFor(p: Player, team: Team, years: number): number {
+  let ask = askFor(p);
+  if (years >= 3 && p.age <= 27) ask *= 1.04;
+  else if (years === 1 && p.age >= 28) ask *= 1.04;
+  if (team.brand >= 65) ask *= 0.96; // 高商业价值吸引自由球员
+  return ask;
+}
+
 export function settleFreeAgency(l: LeagueState, offers: FaOffer[]): FaResult[] {
   const rng = mulberry32(l.seed * 977 + l.season * 1009 + (l.faDay ?? 1) * 37 + 7);
   const me = l.teams[l.userTeamId];
@@ -545,14 +666,12 @@ export function settleFreeAgency(l: LeagueState, offers: FaOffer[]): FaResult[] 
     if (!p) { results.push({ ...base, note: '球员已不在自由市场' }); continue; }
     if (offer.years < 1 || offer.years > 4) { results.push({ ...base, note: '合同年限需 1-4 年' }); continue; }
     if (offer.salary < 250 || offer.salary > 4200) { results.push({ ...base, note: '年薪超出允许范围(250-4200万)' }); continue; }
-    // 名单容量（v0.3.1：休赛期上限 17，开季自动裁至 15）
     if (me.players.length >= ROSTER_MAX) { results.push({ ...base, note: `名单已满 ${ROSTER_MAX} 人，请先裁人腾位` }); continue; }
-    // 预算通道预检（不占用资源；成交时才真正占用特例）
     if (!canSign(l, me, offer.salary)) {
       results.push({ ...base, note: `超出工资帽且无可用特例：只能签底薪(≤${MIN_SALARY}万)或中产(≤${MID_LEVEL}万，每休赛期1次)` });
       continue;
     }
-    const ask = askFor(p);
+    const ask = effectiveAskFor(p, me, offer.years);
     // AI 竞争：找对该位置有需求且付得起的队
     let rival: { team: Team; bid: number } | null = null;
     const candTeams = shuffle(rng, l.teams.filter((t) => t.id !== l.userTeamId && !aiBidUsed.has(t.id)));
@@ -560,7 +679,7 @@ export function settleFreeAgency(l: LeagueState, offers: FaOffer[]): FaResult[] 
       const same = t.players.filter((q) => q.pos === p.pos);
       const needPos = t.players.length < 15 || !same.length || Math.min(...same.map((q) => q.ovr)) < p.ovr - 3;
       if (!needPos) continue;
-      const bid = clamp(Math.round(ask * (0.93 + rng() * 0.15) / 10) * 10, 250, 4200);
+      const bid = clamp(Math.round(askFor(p) * (0.93 + rng() * 0.15) / 10) * 10, 250, 4200);
       if (!canSign(l, t, bid)) continue;
       rival = { team: t, bid };
       aiBidUsed.add(t.id);
@@ -570,13 +689,11 @@ export function settleFreeAgency(l: LeagueState, offers: FaOffer[]): FaResult[] 
     // v1.3 球星成色：追逐 90+（以 ovr≥88 为界）球星时更有吸引力 → 接受门槛从 85% 降到 78%
     const starCharm = me.style === 'star' && p.ovr >= 88 ? 0.78 : 0.85;
     if (!rival) {
-      // 无竞争：报价 ≥ 接受门槛成交，否则谈崩
       if (playerWorth < starCharm) {
-        results.push({ ...base, note: `报价低于 ${p.name} 的预期（要价 ${money(ask)}），谈崩` });
+        results.push({ ...base, note: `报价低于 ${p.name} 的预期（要价 ${money(Math.round(ask / 10) * 10)}），谈崩` });
         continue;
       }
     } else if (rival.bid > offer.salary) {
-      // AI 竞价更高：球员转投
       if (!chargeSign(l, rival.team, rival.bid)) {
         results.push({ ...base, note: `${p.name} 拒绝了报价（${rival.team.name} 出价更高但因薪金问题未能成行）` });
         continue;
@@ -586,7 +703,6 @@ export function settleFreeAgency(l: LeagueState, offers: FaOffer[]): FaResult[] 
       results.push({ ...base, won: false, teamId: rival.team.id, years: rivalYears, salary: rival.bid, note: `${p.name} 接受了 ${rival.team.name} 的更高报价` });
       continue;
     }
-    // 玩家成交（此时占用底薪/中产通道）
     if (!chargeSign(l, me, offer.salary)) {
       results.push({ ...base, note: '薪金通道被其他签约占用（中产特例每队每休赛期仅 1 次）' });
       continue;
@@ -597,31 +713,27 @@ export function settleFreeAgency(l: LeagueState, offers: FaOffer[]): FaResult[] 
   return results;
 }
 
-// ---------- 赛季中自由签约（v0.3.3：自由市场从开档第一赛季即开放） ----------
-// 与休赛期结算的区别：无 AI 竞价（AI 只在休赛期行动），报价 ≥ 要价 85% 即时成交。
-// 薪资通道与休赛期一致：帽下自由签 / 帽上底薪 ≤MIN_SALARY 或中产 ≤MID_LEVEL
-// （每队每赛季 1 次，超税线球队无中产资格）/ 硬顶队仅底薪。
+// ---------- 赛季中自由签约 ----------
 export function signFreeAgentNow(l: LeagueState, teamId: number, pid: number, years: number, salary: number): FaResult {
   const team = l.teams[teamId];
   const p = l.freeAgents.find((x) => x.id === pid);
   const base: FaResult = { pid, name: p?.name ?? '?', ok: false, won: false, teamId: -1, years, salary, note: '' };
-  if (!team || !p) return { ...base, note: '球员已不在自由市场' };  if (years < 1 || years > 4) return { ...base, note: '合同年限需 1-4 年' };
+  if (!team || !p) return { ...base, note: '球员已不在自由市场' };
+  if (years < 1 || years > 4) return { ...base, note: '合同年限需 1-4 年' };
   if (salary < 250 || salary > 4200) return { ...base, note: '年薪超出允许范围(250-4200万)' };
   if (team.players.length >= ROSTER_MAX) return { ...base, note: `名单已满 ${ROSTER_MAX} 人，请先在「交易」页腾出名额` };
   if (!canSign(l, team, salary)) {
     return { ...base, note: `超出工资帽且无可用通道：只能签底薪(≤${MIN_SALARY}万)或中产(≤${MID_LEVEL}万，每队每赛季1次，超税线球队无中产)` };
   }
-  const ask = askFor(p);
-  // v1.3 球星成色：追逐 90+（以 ovr≥88 为界）球星时更有吸引力（接受门槛 85% → 78%）
+  const ask = effectiveAskFor(p, team, years);
   const starCharm = team.style === 'star' && p.ovr >= 88 ? 0.78 : 0.85;
-  if (salary < ask * starCharm) return { ...base, note: `报价低于 ${p.name} 的预期（要价 ${money(ask)}），谈崩` };
+  if (salary < ask * starCharm) return { ...base, note: `报价低于 ${p.name} 的预期（要价 ${money(Math.round(ask / 10) * 10)}），谈崩` };
   if (!chargeSign(l, team, salary)) return { ...base, note: '薪金通道被占用（中产特例每队每赛季仅 1 次）' };
   signTo(l, p, team, years, salary);
   return { ...base, ok: true, won: true, teamId, note: '签约成功' };
 }
 
-// 玩家/球队裁人：球员解除合同回自由市场（休赛期专用；赛季中不可用）
-// 位置保护：某位置仅剩 1 人时不可裁（避免五位置缺口）。
+// 玩家/球队裁人：球员解除合同回自由市场（有薪水裁员产生 50% 当季死钱）
 export function cutPlayer(l: LeagueState, playerId: number): boolean {
   const team = l.teams.find((t) => t.id === l.userTeamId) ?? l.teams.find((t) => t.players.some((p) => p.id === playerId));
   if (!team) return false;
@@ -630,24 +742,25 @@ export function cutPlayer(l: LeagueState, playerId: number): boolean {
   const p = team.players[i];
   const samePos = team.players.filter((q) => q.pos === p.pos).length;
   if (samePos <= 1) return false; // 破位保护
+  const dead = Math.round((p.salary || 0) * 0.5);
+  if (dead > 0) team.deadCap = (team.deadCap ?? 0) + dead;
   team.players.splice(i, 1);
   p.salary = 0;
   p.contractYears = 0;
-  // ⚠️ v2.3.0 用"替换新数组"而非 push：引擎的就地增删不会改变数组引用，
-  //    而 useGame 的 tick 是浅拷贝 → UI 的 useMemo 依赖不会失效（表现为列表不刷新）
   l.freeAgents = [...l.freeAgents, p];
-  addNews(l, `✂️ ${team.name} 裁掉了 ${p.name}（进入自由市场）。`);
+  addNews(l, `✂️ ${team.name} 裁掉了 ${p.name}${dead > 0 ? `（产生 ${money(dead)} 死钱）` : ''}（进入自由市场）。`);
   sortRoster(team);
   return true;
 }
 
-// 签约入队（队满 15 则裁掉"最弱且不破坏五位置"的球员回池）；news 由调用侧保证（此函数不记新闻）
+// 签约入队
 function signTo(l: LeagueState, p: Player, team: Team, years: number, salary: number): void {
-  l.freeAgents = l.freeAgents.filter((x) => x.id !== p.id); // 替换新数组（见 cutPlayer 注释）
+  l.freeAgents = l.freeAgents.filter((x) => x.id !== p.id);
   p.salary = salary;
   p.contractYears = years;
   p.starts = 0;
   p.gp = 0;
+  if (!l.offseason) p.tradeLockUntilDay = l.day + 25;
   team.players.push(p);
   if (team.players.length > ROSTER_MAX) {
     // 裁掉队内最弱且不破坏五位置的人（去向按战力判定）
@@ -721,25 +834,23 @@ export function simulateOffseasonAI(l: LeagueState): void {
         signed++;
       }
     }
-    // 位置深度补强（每队至多 2 人；满员也执行——裁 1 签 1 腾位）：
-    //   · 好货（中产特例/帽下空间可签）需要比队内同位置第 3 人强 ≥4；
-    //   · 底薪级球员（≤MIN_SALARY）差距 ≥2 即可签来充实替补席。
+    // 位置深度补强（每队至多 2 人；2 人以上或 ≥3 人均可升级）
     if (signed < 2) {
       const posOrder: Pos[] = ['PG', 'SG', 'SF', 'PF', 'C'];
       for (const pos of posOrder) {
         if (signed >= 2) break;
         const same = team.players.filter((q) => q.pos === pos);
-        if (same.length < 3) continue; // 位置已有缺口时上面 needCount 已处理
-        const thirdBest = [...same].sort((a, b) => b.ovr - a.ovr)[2];
+        if (same.length < 2) continue;
+        const sortedPos = [...same].sort((a, b) => b.ovr - a.ovr);
+        const refPlayer = sortedPos.length >= 3 ? sortedPos[2] : sortedPos[sortedPos.length - 1];
         const market = [...l.freeAgents].filter((q) => q.pos === pos).sort((a, b) => b.ovr - a.ovr)[0];
         if (!market) continue;
         const ask = askFor(market);
-        const gap = market.ovr - thirdBest.ovr;
-        const goodEnough = ask > MIN_SALARY ? gap >= 4 : gap >= 2; // 底薪门槛放宽
+        const gap = market.ovr - refPlayer.ovr;
+        const goodEnough = ask > MIN_SALARY ? gap >= 4 : gap >= 2;
         if (!goodEnough || !canSign(l, team, ask)) continue;
         if (!chargeSign(l, team, ask)) continue;
-        // 裁掉队内该位置最弱球员腾位（去向按战力判定）
-        const cut = [...same].sort((a, b) => a.ovr - b.ovr)[0];
+        const cut = sortedPos[sortedPos.length - 1];
         const ci = team.players.indexOf(cut);
         if (ci >= 0) team.players.splice(ci, 1);
         releasePlayer(l, cut);
@@ -748,6 +859,58 @@ export function simulateOffseasonAI(l: LeagueState): void {
         signTo(l, market, team, 1 + Math.floor(rng() * 3), ask);
         signed++;
       }
+    }
+  }
+
+  // 市场降价兜底：80+ 球星/主力若因全联盟帽紧滞销，允许降薪至空间/中产或 1 年底薪短约加盟急需球队
+  const bigStars = [...l.freeAgents].filter((p) => p.ovr >= 80).sort((a, b) => b.ovr - a.ovr);
+  for (const star of bigStars) {
+    if (!l.freeAgents.includes(star)) continue;
+    const ask = askFor(star);
+    const cands = l.teams
+      .filter((t) => t.id !== l.userTeamId)
+      .map((t) => {
+        const same = t.players.filter((q) => q.pos === star.pos);
+        const weakestAtPos = same.length ? Math.min(...same.map((q) => q.ovr)) : 0;
+        const need = t.players.length < ROSTER_MAX || weakestAtPos <= star.ovr - 2;
+        const cutCand = t.players.length >= ROSTER_MAX
+          ? [...t.players].filter((q) => t.players.filter((x) => x.pos === q.pos).length > 1)
+              .sort((a, b) => a.ovr - b.ovr)[0]
+          : null;
+        return { t, need, cutCand, score: (star.ovr - weakestAtPos) * 2 + (SALARY_CAP - payrollOf(t)) / 500 };
+      })
+      .filter((x) => x.need && (x.t.players.length < ROSTER_MAX || x.cutCand))
+      .sort((a, b) => b.score - a.score);
+
+    for (const c of cands) {
+      const team = c.t;
+      const freedPay = payrollOf(team) - (c.cutCand ? c.cutCand.salary : 0);
+      let offer = 0;
+      let yrs = 2;
+      if (freedPay + Math.round(ask * 0.72) <= SALARY_CAP) {
+        offer = Math.max(MIN_SALARY, Math.round(ask * 0.72));
+        yrs = 2;
+      } else if (freedPay + MIN_SALARY <= SALARY_CAP) {
+        offer = Math.max(MIN_SALARY, SALARY_CAP - freedPay);
+        yrs = 2;
+      } else if (freedPay <= TAX_LINE && !l.midUsed[team.id]) {
+        offer = Math.min(ask, MID_LEVEL);
+        yrs = 2;
+      } else if (freedPay + MIN_SALARY <= HARD_CAP && star.ovr >= 83) {
+        offer = MIN_SALARY;
+        yrs = 1;
+      }
+      if (offer <= 0) continue;
+      if (c.cutCand) {
+        const ci = team.players.indexOf(c.cutCand);
+        if (ci >= 0) team.players.splice(ci, 1);
+        releasePlayer(l, c.cutCand);
+      }
+      if (!chargeSign(l, team, offer)) continue;
+      const idx = l.freeAgents.indexOf(star);
+      if (idx >= 0) l.freeAgents.splice(idx, 1);
+      signTo(l, star, team, yrs, offer);
+      break;
     }
   }
 }
@@ -805,6 +968,8 @@ export function simulateAIOffseasonTrades(l: LeagueState): void {
       }
     }
     if ((!chipPids.length && !pickIdxs.length) || curVal < target * 0.8) continue;
+    const chipPlayers = chipPids.map((pid) => buyer.players.find((q) => q.id === pid)!).filter(Boolean);
+    if (!aiSellerAccepts(l, seller, star, chipPlayers, pickIdxs, 0.88)) continue;
     const verdict = evaluateTrade(l, seller.id, buyer.id, [star.id], chipPids, [], pickIdxs);
     if (!verdict.accept) continue;
     const names = chipPids.map((pid) => buyer.players.find((q) => q.id === pid)?.name ?? '?');
@@ -825,13 +990,8 @@ export function simulateAIOffseasonTrades(l: LeagueState): void {
 // ---------- 第五步：结束休赛期（收尾名单至 15 / 重置数据 / 新赛程） ----------
 export function finishOffseason(l: LeagueState): void {
   const rng = mulberry32(l.seed + l.season * 77777 + 13);
-  // v2.1 兜底：若选秀尚未完成（玩家没处理完），自动代选全部
+  if (l.userExpiring?.length) resolveAllUserExpiring(l, 'auto');
   if (l.draft) draftComplete(l);
-  // v2.0 兜底：所有球员（含用户队未手动分配的）加点由引擎自动分配完
-  for (const team of l.teams) {
-    for (const p of team.players) if (p.points > 0) autoDistribute(rng, p);
-  }
-  for (const p of l.freeAgents) if (p.points > 0) autoDistribute(rng, p);
   for (const team of l.teams) {
     // 1. 裁到 15（开季 ≤15）：优先裁"冗余位置"的最弱者，避免裁掉独苗造成位置缺口
     while (team.players.length > 15) {
@@ -895,11 +1055,14 @@ export function finishOffseason(l: LeagueState): void {
   l.results = [];
   l.finalsAccum = [];
   l.schedule = makeSchedule(l.teams, rng, 170);
-  l.scheduleIds = l.schedule.map((g) => g.map((r) => r.awayId * 100 + r.homeId));
   for (const team of l.teams) {
     team.win = 0;
     team.loss = 0;
-    for (const p of team.players) resetSeasonStats(p);
+    team.deadCap = 0;
+    for (const p of team.players) {
+      p.tradeLockUntilDay = 0;
+      resetSeasonStats(p);
+    }
   }
   l.offseason = false;
   l.offseasonStep = 0;
@@ -907,6 +1070,7 @@ export function finishOffseason(l: LeagueState): void {
   // v2.3 选秀权滚动窗口：新赛季（year 已 +1）保留未来 3 年内的签（含已交易的持有者），
   // 丢弃刚用完的那一届并补足最远年份（每队 1 首轮 + 1 次轮）
   rollPickPool(l);
-  // v2.3 休赛期结束：清空 AI 报价队列（新赛季重新生成）
+  // v2.3 休赛期结束：清空 AI 报价队列（新赛季重新生成），并收口自由市场池上限
   l.tradeOffers = [];
+  trimFreeAgents(l, 120);
 }

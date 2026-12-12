@@ -1,7 +1,23 @@
 // 战报：单场双方 Box Score
-import { useState } from 'react';
-import type { GameResult, LeagueState } from '../engine/types';
+import { useEffect, useState } from 'react';
+import type { GameResult, LeagueState, Player, Team } from '../engine/types';
 import { POS_CN } from './format';
+import { PlayerModal } from './PlayerModal';
+import { TeamLogo } from './TeamLogo';
+
+function findPlayerAny(l: LeagueState, pid: number, preferTeam: Team): { p: Player; t: Team | null } | null {
+  const local = preferTeam.players.find((pl) => pl.id === pid);
+  if (local) return { p: local, t: preferTeam };
+  for (const t of l.teams) {
+    const found = t.players.find((pl) => pl.id === pid);
+    if (found) return { p: found, t };
+  }
+  const fa = l.freeAgents.find((pl) => pl.id === pid);
+  if (fa) return { p: fa, t: null };
+  const exp = (l.userExpiring ?? []).find((pl) => pl.id === pid);
+  if (exp) return { p: exp, t: null };
+  return null;
+}
 
 export function BoxScoreModal({ l, game, title, onClose }: {
   l: LeagueState; game: GameResult; title: string; onClose: () => void;
@@ -9,7 +25,20 @@ export function BoxScoreModal({ l, game, title, onClose }: {
   const away = l.teams[game.awayId];
   const home = l.teams[game.homeId];
   const awayWin = game.awayScore > game.homeScore;
-  const [side, setSide] = useState<0 | 1>(awayWin ? 0 : 1);
+  const defaultSide: 0 | 1 = game.homeId === l.userTeamId ? 1 : game.awayId === l.userTeamId ? 0 : (awayWin ? 0 : 1);
+  const [side, setSide] = useState<0 | 1>(defaultSide);
+  const [inspect, setInspect] = useState<{ p: Player; t: Team | null } | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (inspect) setInspect(null);
+        else onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, inspect]);
 
   const sideMeta = [
     { team: away, lines: game.awayBox ?? [], score: game.awayScore, win: awayWin },
@@ -20,10 +49,9 @@ export function BoxScoreModal({ l, game, title, onClose }: {
   const rows = meta.lines
     .filter((b) => b.min > 0 || b.fga > 0)
     .sort((a, b) => b.min - a.min)
-    .map((b) => {
-      const p = meta.team.players.find((pl) => pl.id === b.pid);
-      return { b, p };
-    });
+    .map((b) => ({ b, found: findPlayerAny(l, b.pid, meta.team) }));
+
+  const pct = (m: number, a: number) => (a > 0 ? ` (${((m / a) * 100).toFixed(1)}%)` : '');
 
   return (
     <div className="modal-mask" onClick={onClose}>
@@ -31,9 +59,11 @@ export function BoxScoreModal({ l, game, title, onClose }: {
         <div className="modal-head">
           <div className="box-title">
             <div className="box-score">
+              <TeamLogo abbr={away.abbr} size="sm" />
               <span className={`big ${game.awayScore > game.homeScore ? 'win' : ''}`}>{game.awayScore}</span>
               <span className="vs">{away.abbr}  VS  {home.abbr}</span>
               <span className={`big ${game.homeScore > game.awayScore ? 'win' : ''}`}>{game.homeScore}</span>
+              <TeamLogo abbr={home.abbr} size="sm" />
             </div>
             <div className="box-sub">{title}</div>
           </div>
@@ -46,7 +76,7 @@ export function BoxScoreModal({ l, game, title, onClose }: {
               className={`side-tab ${side === i ? 'on' : ''}`}
               onClick={() => setSide(i as 0 | 1)}
             >
-              {m.team.abbr} {m.score} <span className="side-name">{m.team.name}</span>
+              <TeamLogo abbr={m.team.abbr} size="xs" /> {m.team.abbr} {m.score} <span className="side-name">{m.team.name}</span>
             </button>
           ))}
         </div>
@@ -61,11 +91,17 @@ export function BoxScoreModal({ l, game, title, onClose }: {
               </tr>
             </thead>
             <tbody>
-              {rows.map(({ b, p }) => (
+              {rows.map(({ b, found }) => (
                 <tr key={b.pid}>
-                  <td className="pl">{p?.name ?? '#' + b.pid}</td>
-                  <td>{p ? POS_CN[p.pos] : '-'}</td>
-                  <td>{b.min}</td>
+                  <td
+                    className={`pl ${found ? 'clickable' : ''}`}
+                    onClick={() => found && setInspect(found)}
+                    title={found ? '点击查看球员详情' : undefined}
+                  >
+                    {found?.p.name ?? '#' + b.pid}
+                  </td>
+                  <td>{found ? POS_CN[found.p.pos] : '-'}</td>
+                  <td className="num">{b.min}</td>
                   <td className="num hot">{b.pts}</td>
                   <td className="num">{b.reb}</td>
                   <td className="num">{b.ast}</td>
@@ -80,7 +116,6 @@ export function BoxScoreModal({ l, game, title, onClose }: {
                 </tr>
               ))}
             </tbody>
-            {/* v2.5.0：末行加"总计"（全队合计） */}
             <tfoot>
               {(() => {
                 const sum = (f: (b: typeof rows[number]['b']) => number) => rows.reduce((s, r) => s + f(r.b), 0);
@@ -95,7 +130,7 @@ export function BoxScoreModal({ l, game, title, onClose }: {
                   <tr className="box-total-row">
                     <td className="pl">总计</td>
                     <td>—</td>
-                    <td>{s.min}</td>
+                    <td className="num">{s.min}</td>
                     <td className="num">{s.pts}</td>
                     <td className="num">{s.reb}</td>
                     <td className="num">{s.ast}</td>
@@ -103,9 +138,9 @@ export function BoxScoreModal({ l, game, title, onClose }: {
                     <td className="num">{s.blk}</td>
                     <td className="num">{s.tov}</td>
                     <td className="num">{s.pf}</td>
-                    <td className="num">{s.fgm}-{s.fga}</td>
-                    <td className="num">{s.tpm}-{s.tpa}</td>
-                    <td className="num">{s.ftm}-{s.fta}</td>
+                    <td className="num">{s.fgm}-{s.fga}{pct(s.fgm, s.fga)}</td>
+                    <td className="num">{s.tpm}-{s.tpa}{pct(s.tpm, s.tpa)}</td>
+                    <td className="num">{s.ftm}-{s.fta}{pct(s.ftm, s.fta)}</td>
                     <td className="num">—</td>
                   </tr>
                 );
@@ -114,6 +149,7 @@ export function BoxScoreModal({ l, game, title, onClose }: {
           </table>
         </div>
       </div>
+      {inspect && <PlayerModal player={inspect.p} team={inspect.t} onClose={() => setInspect(null)} />}
     </div>
   );
 }

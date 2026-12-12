@@ -5,15 +5,6 @@ import { TEAMS, FIRST_NAMES, LAST_NAMES, FIRST_EN, LAST_EN, POS_ORDER, NATION_PO
 import { REAL_FA, REAL_ROSTER, type RealPlayerInfo } from './realRoster';
 import { clamp, gauss, mulberry32, pick, randInt, shuffle, type Rng } from './rng';
 
-// ---------- 位置模板：attr 相对基准的偏移 ----------
-const POS_OFFSET: Record<Pos, { [k in keyof Attrs]: number }> = {
-  PG: { three: 7, mid: 5, inside: -9, ath: 2, def: -3, pas: 14, reb: -13 },
-  SG: { three: 9, mid: 7, inside: -6, ath: 3, def: -2, pas: 3, reb: -8 },
-  SF: { three: 3, mid: 3, inside: 1, ath: 4, def: 4, pas: 0, reb: 2 },
-  PF: { three: -6, mid: -3, inside: 8, ath: 3, def: 5, pas: -6, reb: 10 },
-  C: { three: -14, mid: -7, inside: 11, ath: -2, def: 8, pas: -8, reb: 14 },
-};
-
 // 展示总评的权重（与位置相关性弱化，统一权重）
 const OVR_W: Record<keyof Attrs, number> = {
   three: 0.14, mid: 0.12, inside: 0.13, ath: 0.14, def: 0.17, pas: 0.14, reb: 0.16,
@@ -231,12 +222,6 @@ export function attrKeys(): (keyof Attrs)[] {
   return ['three', 'mid', 'inside', 'ath', 'def', 'pas', 'reb'];
 }
 
-export function computeOvr(attrs: Attrs): number {
-  let s = 0;
-  for (const k of attrKeys()) s += attrs[k] * OVR_W[k];
-  return Math.round(s);
-}
-
 // ---------- 薪资表（万美元/年，按 OVR 分段） ----------
 // v0.3.1 重新刻度（两轮压缩）：对齐真实 NBA 薪资量级——联盟最强 15 人工资单 ≈ 2.1-2.4 亿
 // （少数豪强可超 2 亿第二土豪线受限制），普通队 1.5-1.9 亿、摆烂队 ~1.2 亿；
@@ -275,10 +260,6 @@ const OLD_SALARY_FOR = (ovr: number): number => {
 // 存档迁移：把旧刻度"标准合同"（salary === 旧表值）换算成新刻度（签约/交易产生的不规则金额不动）
 export function resalaryIfLegacy(p: { ovr: number; salary: number }): void {
   if (p.salary > 0 && p.salary === OLD_SALARY_FOR(p.ovr)) p.salary = salaryFor(p.ovr);
-}
-
-export function formatSalary(w: number): string {
-  return (w / 100).toFixed(1) + '千万';
 }
 
 // ---------- 生成单个球员 ----------
@@ -462,7 +443,6 @@ function finishLeague(rng: Rng, teams: Team[], idSeq: { v: number }, seed: numbe
     day: 0,
     totalDays: 170,
     schedule,
-    scheduleIds: schedule.map((g) => g.map((r) => r.awayId * 100 + r.homeId)),
     teams,
     playoffRounds: [],
     champion: null,
@@ -678,8 +658,8 @@ export function genRookie(rng: Rng, tier: number, idSeq: { v: number }, ovrBonus
   const target = clamp(roll + ovrBonus, 55, Math.min(77 + ovrBonus, 79));
   const p = genPlayer(rng, pos, target, undefined, true, idSeq);
   p.contractYears = 4;
-  // v2.0：潜力 1-10 星（≈旧 60-88 值域映射 3-8 星，最高 8 星不给满）
-  p.potential = potentialToStar(clamp(p.ovr + randInt(rng, 4, 12), 60, 88));
+  // v2.0：潜力 1-10 星（普通新秀按能力映射，高潜天骄在 genDraftClass 分层注入）
+  p.potential = potentialToStar(clamp(p.ovr + randInt(rng, 2, 12), 58, 92));
   return p;
 }
 
@@ -704,11 +684,67 @@ export function makeEnName(rng: Rng): string {
   return enNameToZh(f2 + ' ' + l2) + '二世';
 }
 
-// 按国家姓名池生成中文译名（欧美非拉美 = 名·姓；中日韩 = 姓+名）
-function makeIntlName(rng: Rng, pool: NationPool): string {
+const REAL_FULL_NAMES: Set<string> = (() => {
+  const s = new Set<string>();
+  for (const t of REAL_ROSTER) for (const p of t.players) s.add(p.n);
+  for (const p of REAL_FA) s.add(p.n);
+  return s;
+})();
+
+// 按国家姓名池生成中文译名（欧美非拉美 = 名·姓；中日韩 = 姓+名），避开现役球星重名
+function makeIntlName(rng: Rng, pool: NationPool, used?: Set<string>): string {
+  for (let t = 0; t < 40; t++) {
+    const f = pick(rng, pool.first)[1];
+    const l = pick(rng, pool.last)[1];
+    const cand = pool.nameOrder === 'east' ? `${l}${f}` : `${f}·${l}`;
+    if (!REAL_FULL_NAMES.has(cand) && (!used || !used.has(cand))) {
+      used?.add(cand);
+      return cand;
+    }
+  }
   const f = pick(rng, pool.first)[1];
   const l = pick(rng, pool.last)[1];
-  return pool.nameOrder === 'east' ? `${l}${f}` : `${f}·${l}`;
+  const fallback = pool.nameOrder === 'east' ? `${l}${f}二世` : `${f}·${l}二世`;
+  used?.add(fallback);
+  return fallback;
+}
+
+// 同步调整球员 skills / attrs / baseOvr / tags 到目标总评（避免只改表面 ovr 导致脱节）
+function adjustPlayerOvr(p: Player, targetOvr: number): void {
+  const goal = clamp(Math.round(targetOvr), 40, 99);
+  let guard = 0;
+  while (calcOvr(p.skills) !== goal && guard++ < 400) {
+    const cur = calcOvr(p.skills);
+    if (cur < goal) {
+      // 从中等偏高但未封顶的能力微调上去，保持结构自然
+      const cands = SKILL_KEYS.filter((k) => p.skills[k] < 95).sort((a, b) => p.skills[b] - p.skills[a]);
+      if (!cands.length) break;
+      const k = cands[guard % Math.min(6, cands.length)];
+      p.skills[k] = clamp(p.skills[k] + 1, 25, 99);
+    } else {
+      const cands = SKILL_KEYS.filter((k) => p.skills[k] > 35).sort((a, b) => p.skills[b] - p.skills[a]);
+      if (!cands.length) break;
+      const k = cands[guard % Math.min(6, cands.length)];
+      p.skills[k] = clamp(p.skills[k] - 1, 25, 99);
+    }
+  }
+  p.ovr = calcOvr(p.skills);
+  p.baseSkills = { ...p.skills };
+  p.baseOvr = p.ovr;
+  p.attrs = attrsFromSkills(p.skills);
+  p.baseAttrs = { ...p.attrs };
+  p.tags = assignTags(p);
+}
+
+// 球探评估区间（迷雾展示用：不改动真实 ovr）
+export function scoutedOvrRange(seed: number, p: Player): { lo: number; hi: number; mid: number } {
+  const srng = mulberry32((seed ^ Math.imul(Math.abs(p.id) + 17, 2654435761)) >>> 0);
+  const spread = p.ovr >= 74 ? 2 : 3;
+  const bias = Math.round((srng() - 0.5) * spread * 2);
+  const mid = clamp(p.ovr + bias, 48, 92);
+  const lo = clamp(mid - spread, 45, p.ovr);
+  const hi = clamp(mid + spread, p.ovr, 95);
+  return { lo, hi, mid };
 }
 
 // v2.3.0 国籍配额：美国 60 / 中国 3 / 其他国家 17（合计 80）
@@ -719,43 +755,56 @@ export const DRAFT_INTL = 17;
 export const DRAFT_CN_BONUS = 10;
 
 export function genDraftClass(rng: Rng): Player[] {
+  // 国籍随机分布到各顺位档，让中国与国际新秀也能进入乐透区
+  const natRng = mulberry32(Math.floor(rng() * 0xffffffff) ^ 0x517cc1b7);
+  const slots: ('US' | 'CN' | 'INTL')[] = [
+    ...Array<'US'>(DRAFT_US).fill('US'),
+    ...Array<'CN'>(DRAFT_CN).fill('CN'),
+    ...Array<'INTL'>(DRAFT_INTL).fill('INTL'),
+  ];
+  shuffle(natRng, slots);
+  const usedClassNames = new Set<string>();
   const class80: Player[] = [];
   for (let i = 0; i < 80; i++) {
-    // tier 曲线（v2.3.0 修正）：此前 tier = i/3，从第 30 顺位起 target 就触底 → 次轮秀清一色 55 分。
-    // 现在 0 → 5.4 平滑递减，让 80 人形成真实梯度（状元级 ~76 → 首轮末 ~66 → 次轮末 ~55）。
     const tier = (i / 80) * 5.4;
-    // v2.6.1：中国新秀（第 61-63 顺位段）在生成时 +DRAFT_CN_BONUS 能力；
-    //   不额外消耗 rng → 其余 77 人的生成结果与旧版逐位一致。
-    const isCn = i >= DRAFT_US && i < DRAFT_US + DRAFT_CN;
-    const p = genRookie(rng, tier, { v: -1 }, isCn ? DRAFT_CN_BONUS : 0); // id 由调用方重新分配
+    const nat = slots[i];
+    const isCn = nat === 'CN';
+    const p = genRookie(rng, tier, { v: -1 }, isCn ? DRAFT_CN_BONUS : 0);
     p.id = -1;
-    // v2.3.0 国籍分布：0-59 美国 / 60-62 中国 / 63-79 其他国家（具体国家，不再出现"欧洲/南美"这类地区名）
-    //   姓名规则：美国 = 英文名（与真实名单一致）；中国 = 中文姓名；
-    //   其他国家 = 按该国本土姓名生成后译为中文常见译名（法国 Victor → 维克托·文班亚马；日本 八村塁）
-    if (i < DRAFT_US) {
+    if (nat === 'US') {
       p.nation = '美国';
       p.name = makeEnName(rng);
+      while (usedClassNames.has(p.name)) p.name = makeEnName(rng);
+      usedClassNames.add(p.name);
     } else if (isCn) {
       p.nation = '中国';
-      // 保留 genPlayer 生成的中文姓名（姓 + 名）
+      while (usedClassNames.has(p.name)) p.name += '二';
+      usedClassNames.add(p.name);
     } else {
       const pool = pick(rng, NATION_POOLS);
       p.nation = pool.nation;
-      p.name = makeIntlName(rng, pool);
+      p.name = makeIntlName(rng, pool, usedClassNames);
     }
-    // 压回 <80（保持"其余都低于 80"；≥80 的幸运儿稍后随机指定）
-    if (p.ovr >= 80) p.ovr = 79;
+    // 压回 <80（保持"其余都低于 80"；≥80 的幸运儿稍后随机指定），并同步技能与实战属性
+    if (p.ovr >= 80) adjustPlayerOvr(p, 79);
     class80.push(p);
   }
-  // v2.1：保证恰好 1 名总评 ≥80，但"未必是状元"——随机选一名新秀给 +3（80-83）
-  // v2.3.0：天骄从"高实力区间"里选（此前 80 人完全等概率，会出现 OVR 80 却只有 3 星潜力的怪状元），
-  //         命中后潜力至少 7 星，让新秀榜的头部球员名副其实
   const hotPool = class80.map((p, i) => ({ p, i })).filter((x) => x.p.ovr >= 72);
   const lucky = hotPool.length
     ? hotPool[Math.floor(rng() * hotPool.length)].i
     : Math.floor(rng() * 80);
-  class80[lucky].ovr = clamp(class80[lucky].ovr + 3, 80, 83);
-  class80[lucky].potential = Math.max(class80[lucky].potential, 7);
+  adjustPlayerOvr(class80[lucky], clamp(class80[lucky].ovr + 3, 80, 83));
+  class80[lucky].potential = 10;
+
+  // 乐透区补足 2-3 名 9 星全明星胚子，保障 10 年长期王朝仍有新超巨接棒
+  const eliteCands = class80
+    .map((p, i) => ({ p, i }))
+    .filter((x) => x.i !== lucky && x.i < 20 && x.p.ovr >= 71);
+  shuffle(natRng, eliteCands);
+  const starTarget = 2 + (natRng() < 0.5 ? 1 : 0);
+  for (let k = 0; k < Math.min(starTarget, eliteCands.length); k++) {
+    eliteCands[k].p.potential = Math.max(eliteCands[k].p.potential, 9);
+  }
   return class80;
 }
 
@@ -777,8 +826,8 @@ export function genFreeAgent(rng: Rng, pos?: Pos): Player {
   p.salary = 0;
   p.contractYears = 0;
   p.exp = clamp(age - 18, 1, 20);
-  if (age <= 23) p.potential = clamp(p.ovr + randInt(rng, 5, 16), 60, 99);
-  else if (age >= 32) p.potential = Math.min(p.potential, p.ovr);
+  if (age <= 23) p.potential = potentialToStar(clamp(p.ovr + randInt(rng, 5, 16), 60, 99));
+  else if (age >= 32) p.potential = Math.min(p.potential, potentialToStar(p.ovr));
   return p;
 }
 
@@ -833,14 +882,26 @@ function growOfReal(rp: RealPlayerInfo): number {
 }
 
 // ---------- v0.3.7 位置调整：拖拽换位后能力值随位置适配 ----------
-// 位置适配轮廓（相对基准 1.0）：外线吃三分/组织，内线吃篮板/内线终结/防守
-const POS_PROFILE: Record<Pos, { [k in keyof Attrs]: number }> = {
+// 位置适配轮廓（加权均值为 1.0，杜绝跨位置白嫖总评通胀）：外线吃三分/组织，内线吃篮板/内线终结/防守
+const RAW_POS_PROFILE: Record<Pos, { [k in keyof Attrs]: number }> = {
   PG: { three: 1.00, mid: 0.97, inside: 0.72, ath: 0.96, def: 0.92, pas: 1.12, reb: 0.70 },
   SG: { three: 1.02, mid: 1.00, inside: 0.80, ath: 0.97, def: 0.95, pas: 0.98, reb: 0.80 },
   SF: { three: 0.97, mid: 0.97, inside: 0.92, ath: 1.00, def: 1.00, pas: 0.92, reb: 0.95 },
   PF: { three: 0.88, mid: 0.92, inside: 1.02, ath: 0.97, def: 1.02, pas: 0.85, reb: 1.08 },
   C: { three: 0.78, mid: 0.85, inside: 1.08, ath: 0.90, def: 1.05, pas: 0.78, reb: 1.16 },
 };
+const POS_PROFILE: Record<Pos, { [k in keyof Attrs]: number }> = (() => {
+  const out = {} as Record<Pos, { [k in keyof Attrs]: number }>;
+  for (const pos of POS_ORDER) {
+    const raw = RAW_POS_PROFILE[pos];
+    let wsum = 0;
+    for (const k of attrKeys()) wsum += raw[k] * OVR_W[k];
+    const row = {} as { [k in keyof Attrs]: number };
+    for (const k of attrKeys()) row[k] = raw[k] / wsum;
+    out[pos] = row;
+  }
+  return out;
+})();
 
 // 结合 18 项技能成长/衰减增量后的「基准位置实战属性」（未成长时恒等于 baseAttrs）
 export function effectiveBaseAttrs(p: Player): Attrs {
@@ -989,12 +1050,12 @@ export function applyTeamStyle(l: LeagueState, style: 'youth' | 'star' | null): 
   l.cultureId = style; // 冗余字段与 Team.style 同步（旧档/UI 兼容）
 }
 
-// 应用执教风格（用户队，三选一）：写入 coachStyle + 静态加成（重选时覆盖，防重复叠加）
+// 应用执教风格（用户队，三选一）：写入 coachStyle + 保底加成（不覆盖历史更高值）
 export function applyCoachStyle(l: LeagueState, coach: 'iron' | 'locker' | 'brand' | null): void {
   const t = l.teams[l.userTeamId];
   if (!t) return;
   t.coachStyle = coach;
-  if (coach === 'iron') t.discipline = clamp(50 + 8, 0, 100);       // 铁血手腕：纪律上升
-  else if (coach === 'locker') t.chemistry = clamp(50 + 8, 0, 100); // 更衣室：化学反应上升
+  if (coach === 'iron') t.discipline = Math.max(t.discipline, 58);              // 铁血手腕：纪律保底 58
+  else if (coach === 'locker') t.chemistry = Math.max(t.chemistry, 58);        // 更衣室：化学反应保底 58
   else if (coach === 'brand') t.fans = Math.min(600, Math.max(t.fans, 100 + 40)); // 商业价值：球迷增长
 }

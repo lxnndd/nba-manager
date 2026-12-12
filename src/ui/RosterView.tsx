@@ -1,11 +1,13 @@
-// 阵容视图：五位置深度卡 + 轮换/球权/战术自定义（v0.3.1）+ 位置拖拽换位（v0.3.7）
+// 阵容视图：五位置深度卡 + 轮换/球权/战术自定义 + 位置拖拽换位 + 薪资帽进度
 import { useState } from 'react';
 import type { LeagueState, Player, Pos } from '../engine/types';
 import { manualRotation, targetMinutes, AUTO_MINUTES } from '../engine/sim';
 import { repositionPlayer, TEAM_STYLES, COACH_STYLES } from '../engine/gen';
+import { SALARY_CAP, TAX_LINE, HARD_CAP, payrollOf } from '../engine/league';
 import { POS_CN, money, ovrClass, perGameLineOf } from './format';
 import { PlayerModal } from './PlayerModal';
 import { PlayerFace } from './PlayerFace';
+import { ConfirmModal } from './ConfirmModal';
 import type { GameApi } from './useGame';
 
 const POS_LIST: Pos[] = ['PG', 'SG', 'SF', 'PF', 'C'];
@@ -18,27 +20,29 @@ export function RosterView({ api }: { api: GameApi }) {
   const [dragPid, setDragPid] = useState<number | null>(null);
   const [dropPos, setDropPos] = useState<Pos | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  // v2.7.1：点开"风格 / 执教 / 羁绊"查看详情
+  const [confirmReset, setConfirmReset] = useState(false);
   const [info, setInfo] = useState<{ kind: 'team' | 'coach' | 'bond'; id?: string } | null>(null);
-  // v2.5.0：常规赛结束后（季后赛进行中/已结束）阵容页切换显示季后赛数据
   const poMode = l.playoffRounds.length > 0;
-  // v2.7.1：羁绊统计提到组件层（气质面板与详情弹窗共用）
+  const [overCard, setOverCard] = useState<{ pos: Pos; idx: number } | null>(null);
+
   const bonds: [string, number][] = (() => {
     const cnt: Record<string, number> = {};
     for (const p of me.players) for (const t of p.tags ?? []) cnt[t] = (cnt[t] ?? 0) + 1;
     return Object.entries(cnt).filter(([, n]) => n >= 2);
   })();
 
-  // v2.7.2：去掉卡片上的 ↑↓ 按钮，改为**拖动**排序（同列拖动=调整轮换顺序；拖到另一列=主副互换）
-  const [overCard, setOverCard] = useState<{ pos: Pos; idx: number } | null>(null);
   const autoMinOf = (p: Player) => {
     const same = me.players.filter((q) => q.pos === p.pos);
     const idx = same.indexOf(p);
     return AUTO_MINUTES[Math.min(Math.max(idx, 0), AUTO_MINUTES.length - 1)];
   };
+
+  const dragPlayer = me.players.find((q) => q.id === dragPid) ?? null;
+  const canDropTo = (pos: Pos) => !!dragPlayer && (dragPlayer.pos === pos || dragPlayer.secPos === pos);
+
   const dropOnCard = (e: React.DragEvent, pos: Pos, idx: number) => {
     e.preventDefault();
-    e.stopPropagation(); // 别冒泡到 .pos-col（那是"拖到列上"的主副互换）
+    e.stopPropagation();
     const pid = Number(e.dataTransfer.getData('text/plain')) || dragPid;
     setDragPid(null);
     setDropPos(null);
@@ -47,7 +51,6 @@ export function RosterView({ api }: { api: GameApi }) {
     const dragged = me.players.find((p) => p.id === pid);
     if (!dragged) return;
     if (dragged.pos === pos) {
-      // 同一位置内：拖到第 idx 张卡片处（重新排序）
       const same = me.players.filter((p) => p.pos === pos);
       const from = same.findIndex((p) => p.id === pid);
       if (from === -1 || from === idx) return;
@@ -57,8 +60,7 @@ export function RosterView({ api }: { api: GameApi }) {
       const slots = me.players.map((p, i) => (p.pos === pos ? i : -1)).filter((i) => i >= 0);
       slots.forEach((gi, k) => { me.players[gi] = arr[k]; });
       api.tick();
-    } else if (dragged.secPos === pos) {
-      // 拖到自己能打的另一个位置 → 主副互换
+    } else {
       try {
         const res = repositionPlayer(me, pid, pos);
         api.tick();
@@ -79,19 +81,20 @@ export function RosterView({ api }: { api: GameApi }) {
   };
   const resetAll = () => {
     for (const p of me.players) { p.min = null; p.usage = null; }
+    setConfirmReset(false);
     api.tick();
   };
-  // ---- v0.3.7 位置拖拽（v2.0 双位置：只能拖到该球员的 {主,副} 位置，主副互换） ----
+
   const onDragStart = (e: React.DragEvent, pid: number) => {
+    const tag = (e.target as HTMLElement)?.tagName;
+    if (tag === 'INPUT' || tag === 'BUTTON') { e.preventDefault(); return; }
     e.dataTransfer.setData('text/plain', String(pid));
     e.dataTransfer.effectAllowed = 'move';
     setDragPid(pid);
   };
-  const dragPlayer = me.players.find((q) => q.id === dragPid) ?? null;
-  const canDropTo = (pos: Pos) => !!dragPlayer && (dragPlayer.pos === pos || dragPlayer.secPos === pos);
   const onDragOver = (e: React.DragEvent, pos: Pos) => {
     e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
+    e.dataTransfer.dropEffect = canDropTo(pos) ? 'move' : 'none';
     if (canDropTo(pos)) setDropPos(pos);
     else setDropPos(null);
   };
@@ -103,6 +106,7 @@ export function RosterView({ api }: { api: GameApi }) {
     const pid = Number(e.dataTransfer.getData('text/plain')) || dragPid;
     setDragPid(null);
     setDropPos(null);
+    setOverCard(null);
     if (!Number.isFinite(pid) || !pid) return;
     try {
       const res = repositionPlayer(me, pid, pos);
@@ -114,21 +118,28 @@ export function RosterView({ api }: { api: GameApi }) {
   };
 
   const manual = manualRotation(me) || me.players.some((p) => p.usage != null);
-  // 每位置目标分钟合计（警告用）
   const posTotal: Record<string, number> = {};
   for (const p of me.players) {
     posTotal[p.pos] = (posTotal[p.pos] ?? 0) + targetMinutes(p, me);
   }
   const injured = me.players.filter((p) => p.injury);
-  // v2.0 伤病卡颜色：伤停 ≥1 个完整赛季（82 场）→ 红卡；其余伤停 → 黄卡
   const injClass = (p: Player) => (!p.injury ? '' : p.injury.games >= 82 ? 'inj-season' : 'inj-out');
+  const payroll = payrollOf(me);
+  const deadCap = me.deadCap || 0;
+  const capPct = Math.min(100, Math.round((payroll / HARD_CAP) * 100));
+  const capStatus = payroll > HARD_CAP ? '超硬顶' : payroll > TAX_LINE ? '超税线' : payroll > SALARY_CAP ? '帽上' : `空间 ${money(SALARY_CAP - payroll)}`;
 
   return (
     <div className="view">
       <div className="status-strip">
         <div className="chip strong">{me.city} {me.name}</div>
         <div className="chip">战绩 {me.win}-{me.loss}</div>
-        <div className="chip">阵容 {me.players.length} 人（交易期 13-17，开季 15）</div>
+        <div className="chip">阵容 {me.players.length} 人</div>
+        <div className={`chip ${payroll > TAX_LINE ? 'warn-chip' : ''}`} title={`工资帽 ${money(SALARY_CAP)} / 税线 ${money(TAX_LINE)} / 硬顶 ${money(HARD_CAP)}`}>
+          💵 薪资 {money(payroll)} · {capStatus}
+          {deadCap > 0 && `（含死钱 ${money(deadCap)}）`}
+          <span className="cap-mini-bar"><span className={`cap-mini-fill ${payroll > HARD_CAP ? 'hard' : payroll > TAX_LINE ? 'tax' : ''}`} style={{ width: `${capPct}%` }} /></span>
+        </div>
         {injured.length > 0
           ? <div className="chip injury-chip">🏥 伤停：{injured.map((p) => `${p.name}（${p.injury!.games}场）`).join('、')}</div>
           : <div className="chip">🏥 无伤停</div>}
@@ -136,9 +147,8 @@ export function RosterView({ api }: { api: GameApi }) {
 
       {notice && <div className="err-banner info" onClick={() => setNotice(null)}>{notice}（点击关闭）</div>}
 
-      {/* v1.2 球队气质：化学反应/纪律/商业价值/粉丝（随赛后随机事件变化） */}
       <div className="team-meta-panel" style={{ marginBottom: 10 }}>
-        <div className="action-title" title="化学反应提升季后赛表现 · 纪律提升常规赛稳定性（减少爆冷） · 粉丝量比拼临时提升表现（主场粉丝默认 +30% 加成）">
+        <div className="action-title" title="化学反应、纪律、商业价值与主场粉丝都会在比赛与签约中发挥作用">
           📊 球队气质
         </div>
         <div className="team-meta-grid">
@@ -150,12 +160,12 @@ export function RosterView({ api }: { api: GameApi }) {
           <div className="meta-item">
             <span className="meta-label">📋 纪律</span>
             <div className="attr-track"><div className="attr-fill" style={{ width: `${me.discipline}%` }} /></div>
-            <span className="meta-val">{me.discipline}</span>
+            <span className="meta-val">{Math.round(me.discipline)}</span>
           </div>
           <div className="meta-item">
             <span className="meta-label">💰 商业价值</span>
             <div className="attr-track"><div className="attr-fill" style={{ width: `${me.brand}%` }} /></div>
-            <span className="meta-val">{me.brand}</span>
+            <span className="meta-val">{Math.round(me.brand)}</span>
           </div>
           <div className="meta-item fans">
             <span className="meta-label">🔥 粉丝</span>
@@ -188,58 +198,60 @@ export function RosterView({ api }: { api: GameApi }) {
         })()}
       </div>
 
-      {/* v1.0.1：原「轮换与战术」面板已移除——分钟/球权在位置卡片里改，战术发起位置点位置标题即可。
-          这里只留一条状态与重置工具条。 */}
       <div className="rot-bar" style={{ marginBottom: 10 }}>
-        <span className="dim">{manual ? '⚙️ 自定义分钟/球权生效中' : '⚙️ 自动轮换'}</span>
+        <span className="dim">{manual ? '⚙️ 自定义轮换生效中' : '⚙️ 自动轮换'} · 点位置标题可切换战术发起点</span>
         <span className="spacer" />
-        <button className="btn sm" onClick={resetAll}>↺ 恢复自动轮换</button>
+        <button className="btn sm" disabled={!manual} onClick={() => setConfirmReset(true)}>↺ 恢复自动轮换</button>
       </div>
       {Object.entries(posTotal).filter(([, sum]) => sum > MIN_MAX).map(([pos, sum]) => (
-        <div className="warn-text" key={pos}>⚠️ {POS_CN[pos]} 位置分钟合计 {Math.round(sum)} 超过 48，超出部分不会兑现</div>
+        <div className="warn-text" key={pos}>⚠️ {POS_CN[pos]} 位置分钟合计 {Math.round(sum)} 超过 48，超出部分按比例缩减</div>
       ))}
 
       <div className="roster-cols">
         {POS_LIST.map((pos) => {
           const list = me.players.filter((p) => p.pos === pos);
+          const legal = canDropTo(pos);
           return (
             <div
-              className={`pos-col ${dropPos === pos ? 'drop-target' : ''} ${canDropTo(pos) ? 'dropable' : ''}`}
+              className={`pos-col ${dropPos === pos ? 'drop-target' : ''} ${legal ? 'dropable' : ''}`}
               key={pos}
               onDragOver={(e) => onDragOver(e, pos)}
               onDragLeave={onDragLeave}
               onDrop={(e) => onDrop(e, pos)}
             >
-              {/* v2.7.1：战术发起位置与位置卡片合并——点这一列的标题即设为本队战术发起位置 */}
               <div
                 className={`pos-head ${me.initiator === pos ? 'initiator' : ''}`}
                 onClick={() => { me.initiator = pos; api.tick(); }}
-                title={me.initiator === pos ? '当前战术发起位置（点其它位置可切换）' : '点击把这一位置设为战术发起位置'}
+                title={me.initiator === pos ? '当前战术发起位置' : '点击设为战术发起位置'}
               >
-                {me.initiator === pos && <span className="pos-init">🎯</span>}
-                {POS_CN[pos]} <span className="dim">({pos} ×{list.length})</span>
-                {posTotal[pos] != null && <span className="dim"> · {Math.round(posTotal[pos])}min</span>}
-                {dropPos === pos && <span className="drop-hint">松开换位</span>}
+                {me.initiator === pos && <span className="pos-init">🎯 发起</span>}
+                {POS_CN[pos]} <span className="dim">({list.length}人)</span>
+                {posTotal[pos] != null && <span className="dim"> · {Math.round(posTotal[pos])}分钟</span>}
               </div>
               {list.map((p, i) => (
                 <div
-                  className={`roster-card ${i === 0 ? 'starter' : ''} ${dragPid === p.id ? 'dragging' : ''} ${injClass(p)} ${overCard && overCard.pos === pos && overCard.idx === i ? 'drop-on' : ''}`}
+                  className={`roster-card ${i === 0 ? 'starter' : ''} ${dragPid === p.id ? 'dragging' : ''} ${injClass(p)} ${legal && overCard && overCard.pos === pos && overCard.idx === i ? 'drop-on' : ''}`}
                   key={p.id}
                   draggable
                   onDragStart={(e) => onDragStart(e, p.id)}
                   onDragEnd={() => { setDragPid(null); setDropPos(null); setOverCard(null); }}
-                  onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); if (dragPid != null && dragPid !== p.id) setOverCard({ pos, idx: i }); }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (dragPid != null && dragPid !== p.id && legal) setOverCard({ pos, idx: i });
+                    else setOverCard(null);
+                  }}
                   onDragLeave={() => setOverCard((c) => (c && c.pos === pos && c.idx === i ? null : c))}
                   onDrop={(e) => dropOnCard(e, pos, i)}
                   onClick={() => setSel(p)}
-                  title={`${p.name} 可打 ${POS_CN[p.pos]}/${POS_CN[p.secPos]} · 同列拖动 = 调整轮换顺序，拖到另一列 = 主副互换`}
+                  title={`${p.name} · 可打 ${POS_CN[p.pos]}/${POS_CN[p.secPos]} · 薪资 ${money(p.salary)}`}
                 >
                   <div className="rc-left">
                     <PlayerFace p={p} size="xs" abbr={me.abbr} />
                     <span className={`rc-ovr ${ovrClass(p.ovr)}`}>{p.ovr}</span>
                     <div className="rc-info">
                       <div className="rc-name">{p.name}{i === 0 && <span className="tag-starter">首发</span>}{p.injury && <span className="injury-tag">🏥{p.injury.games}场</span>}</div>
-                      <div className="rc-sub">{p.age}岁 · 潜{p.potential}星 · {POS_CN[p.pos]}/{POS_CN[p.secPos]}</div>
+                      <div className="rc-sub">{p.age}岁 · 潜{p.potential}星 · {POS_CN[p.pos]}/{POS_CN[p.secPos]} · {money(p.salary)}</div>
                       {(p.tags ?? []).length > 0 && (
                         <div className="rc-tags">
                           {p.tags.map((t) => <span className="tag-badge xs" key={t}>{t}</span>)}
@@ -250,7 +262,6 @@ export function RosterView({ api }: { api: GameApi }) {
                   <div className={`rc-mid ${poMode ? 'po' : ''}`}>
                     {poMode ? `季后赛 ${perGameLineOf(p, true)}` : perGameLineOf(p, false)}
                   </div>
-                  {/* v2.7.2：上场时间与球权权重搬进卡片（原在轮换表里），并去掉薪资与 ↑↓ 按钮 */}
                   <div className="rc-foot">
                     <span className="rc-field" onClick={(e) => e.stopPropagation()} title="场均上场时间（0-48）">
                       <span className="rf-label">时间</span>
@@ -259,6 +270,7 @@ export function RosterView({ api }: { api: GameApi }) {
                         type="number" min={0} max={48}
                         value={p.min ?? ''}
                         placeholder={String(autoMinOf(p))}
+                        onMouseDown={(e) => e.stopPropagation()}
                         onChange={(e) => {
                           const v = Number(e.target.value);
                           if (e.target.value === '' || Number.isNaN(v)) { p.min = null; api.tick(); return; }
@@ -269,15 +281,18 @@ export function RosterView({ api }: { api: GameApi }) {
                     </span>
                     <span className="rc-field" onClick={(e) => e.stopPropagation()} title="球权权重（0-10）：越大越多持球与出手">
                       <span className="rf-label">球权</span>
+                      <button className="rf-btn" disabled={(p.usage ?? 5) <= 0} onClick={() => setUsage(p, (p.usage ?? 5) - 1)}>−</button>
                       <input
                         type="number" min={0} max={10}
                         value={p.usage ?? ''}
                         placeholder="自动"
+                        onMouseDown={(e) => e.stopPropagation()}
                         onChange={(e) => {
                           if (e.target.value === '') { setUsage(p, null); return; }
                           setUsage(p, Number(e.target.value));
                         }}
                       />
+                      <button className="rf-btn" disabled={p.usage != null && p.usage >= 10} onClick={() => setUsage(p, (p.usage ?? 5) + 1)}>+</button>
                     </span>
                   </div>
                 </div>
@@ -288,7 +303,6 @@ export function RosterView({ api }: { api: GameApi }) {
         })}
       </div>
 
-      {/* v2.7.1：风格 / 执教 / 羁绊 详情弹窗 */}
       {info && (
         <div className="modal-mask" onClick={() => setInfo(null)}>
           <div className="modal info-modal" onClick={(e) => e.stopPropagation()}>
@@ -320,7 +334,7 @@ export function RosterView({ api }: { api: GameApi }) {
                     return (
                       <div className="info-row on" key={tag}>
                         <div className="ir-title">{tag} ×{n}</div>
-                        <div className="ir-desc">加成 +{(k * 0.12).toFixed(2)} 进攻 / +{(k * 0.06).toFixed(2)} 防守（比赛内生效）</div>
+                        <div className="ir-desc">进攻 +{(k * 0.25).toFixed(2)}% · 防守 +{(k * 0.15).toFixed(2)}%</div>
                         <div className="ir-desc dim">{who}</div>
                       </div>
                     );
@@ -329,6 +343,16 @@ export function RosterView({ api }: { api: GameApi }) {
             </div>
           </div>
         </div>
+      )}
+
+      {confirmReset && (
+        <ConfirmModal
+          title="恢复自动轮换"
+          message="确定清空所有自定义的出场时间与球权设置，恢复为系统自动轮换吗？"
+          confirmText="确认恢复"
+          onCancel={() => setConfirmReset(false)}
+          onConfirm={resetAll}
+        />
       )}
 
       {sel && <PlayerModal player={sel} team={me} onClose={() => setSel(null)} />}

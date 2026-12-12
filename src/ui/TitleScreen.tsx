@@ -1,95 +1,59 @@
-// 标题屏：新游戏（规则分流 → 选队 → 球队风格 → 执教风格）/ 继续游戏
-// v2.7.0：
-//   · 背景换成 50 张真实 NBA 官方比赛照片，**1 秒轮换**（双层交叉淡入 + 提前预加载）
-//   · 新增「新手先看规则 / 老手直接开始」分流页：全部规则集中在这里，各界面不再散落说明文字
-//   · 移除导入存档（用户要求：不需要存档导入导出功能）
-import { useEffect, useRef, useState } from 'react';
-import type { GameApi } from './useGame';
+// 标题屏：多槽位存档 / 规则分流 / 选队预览 / 风格选择
+import { useMemo, useState } from 'react';
+import { SAVE_SLOTS, type GameApi } from './useGame';
 import { TEAMS } from '../engine/data';
-import { createRealLeague, TEAM_STYLES, COACH_STYLES, applyTeamStyle, applyCoachStyle, type StyleOption } from '../engine/gen';
+import { REAL_ROSTER } from '../engine/realRoster';
+import {
+  createRealLeague, TEAM_STYLES, COACH_STYLES,
+  applyTeamStyle, applyCoachStyle, salaryFor, type StyleOption,
+} from '../engine/gen';
+import { SALARY_CAP, TAX_LINE } from '../engine/league';
 import { TeamLogo } from './TeamLogo';
 import { useBackdropRotation } from './backdrops';
+import { RULES } from './RulesModal';
+import { ConfirmModal } from './ConfirmModal';
+import { money } from './format';
 
-// 主菜单背景：真实 NBA 官方比赛照片（tools/fetch-nba-photos.ps1 抓取并压缩为 1920×1080）
-// v2.7.1：与游戏内共用 src/ui/backdrops.ts 的轮换（5 秒一张）
+const SLOT_LABEL: Record<string, string> = {
+  slot1: '存档 1',
+  slot2: '存档 2',
+  slot3: '存档 3',
+  auto: '旧版自动档',
+};
 
-// 规则页内容：所有规则集中在此
-const RULES: { icon: string; title: string; items: string[] }[] = [
-  {
-    icon: '🎯', title: '目标与赛季流程',
-    items: [
-      '你是一支 NBA 球队的总经理：82 场常规赛 → 季后赛 → 总决赛。',
-      '赛季结束后进入休赛期，依次处理：合同到期与续约 → 乐透抽签 → 选秀大会 → 自由市场。',
-      '常规赛期间可随时交易、签约自由球员、调整轮换；交易截止日之后只能签约。',
-    ],
-  },
-  {
-    icon: '🏀', title: '阵容与轮换',
-    items: [
-      '名单上限 17 人（开季前需裁到 15 人）；某个位置缺人时，引擎会自动向相邻位置借人顶上。',
-      '轮换页可自定义每人「分钟/场（0-48）」与「球权权重（0-10）」：球权拉满 = 更多持球与出手。',
-      '把球员拖到他的主/副位置列 = 主副互换，能力值按新位置适配；交易身价与摆在哪个位置无关。',
-    ],
-  },
-  {
-    icon: '💰', title: '工资与签约',
-    items: [
-      '工资帽 1.54 亿 · 奢侈税线 1.87 亿 · 第二土豪线（硬顶）2.0 亿——任何操作都不能超过硬顶。',
-      '帽下有空间可自由签约；超帽后只能签底薪（≤300 万）或中产（≤1300 万，每赛季 1 次，超税线无中产）。',
-      '报价达到球员要价的 85% 即当场成交；赛季中的自由市场没有 AI 竞价，休赛期才会有人抢。',
-    ],
-  },
-  {
-    icon: '🔁', title: '交易规则',
-    items: [
-      '双方薪资需匹配，超出奢侈税线的球队交易后薪金不得增加；每笔交易都要过名单与硬顶校验。',
-      'OVR ≥ 85 是各队的「中流砥柱」：只能用同等或更强的核心一对一置换——不许降级，也不许拿更老的同档核心换更年轻的。',
-      '球队对自己前两位球员要价 1.5 倍：想挖走别人的当家，必须多付 50% 的价值。',
-      '能力档位估值：OVR < 75 半价 / 75-79 打 8 折 / 80-84 原价 / 85-89 涨 20% / 90 及以上涨 40%。',
-      '可以给球员「上锁」：锁定后不会收到 AI 的交易报价，也不会被搜索器当作筹码。',
-    ],
-  },
-  {
-    icon: '🎓', title: '选秀',
-    items: [
-      '两轮共 60 个签位；14 支乐透队抽签决定前 14 顺位，其余按战绩倒序排列。',
-      '新秀榜提前一整年可见（位置 / 年龄 / 身高 / 体重 / 臂展 / 国籍 / 潜力），方便提前做功课。',
-      '中国新秀每届整体能力 +10，更容易在首轮被选中、也更容易打出来。',
-    ],
-  },
-  {
-    icon: '🩹', title: '伤病与数据',
-    items: [
-      '受伤球员自动缺席，由同位置替补顶上；出场场次递减归零后复出；每个休赛期统一康复。',
-      '数据榜分常规赛 / 季后赛，实时显示全部上榜球员数据。',
-      '季后赛数据独立统计，新赛季开始后归零重新记录。',
-    ],
-  },
-  {
-    icon: '🏆', title: '奖项',
-    items: [
-      '常规赛 MVP / 最佳防守球员 / 最佳阵容 / 最佳防守阵容 / 最佳新秀阵容。',
-      '总冠军 + 总决赛 MVP；冠军阵容与历年荣誉记录在「联盟 → 荣誉殿堂」。',
-    ],
-  },
-];
-
-export function TitleScreen({ api }: { api: GameApi }) {
+export function TitleScreen({ api, onOpenRules }: { api: GameApi; onOpenRules: () => void }) {
   const [stage, setStage] = useState<'menu' | 'guide' | 'rules' | 'pick' | 'style' | 'coach'>('menu');
+  const [targetSlot, setTargetSlot] = useState<string>('slot1');
   const [chosenTeam, setChosenTeam] = useState<number | null>(null);
   const [teamStyle, setTeamStyle] = useState<'youth' | 'star' | null>(null);
   const [busy, setBusy] = useState(false);
-  const [armNew, setArmNew] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const armTimerRef = useRef<number | null>(null);
-  useEffect(() => () => { if (armTimerRef.current) window.clearTimeout(armTimerRef.current); }, []);
+  const [confirmDeleteSlot, setConfirmDeleteSlot] = useState<string | null>(null);
+  const [confirmOverwriteSlot, setConfirmOverwriteSlot] = useState<string | null>(null);
 
-  // 背景轮播：与游戏内共用同一套照片（5 秒一张，双层交叉淡入 + 预加载）
   const { srcs, active } = useBackdropRotation();
 
-  const fmtTime = api.saveTime
-    ? new Date(api.saveTime).toLocaleString('zh-CN', { hour12: false })
-    : null;
+  const slotMap = useMemo(() => {
+    const m = new Map(api.slots.map((s) => [s.name, s]));
+    return m;
+  }, [api.slots]);
+
+  // 预计算每支球队实力、当家球星与薪资，方便选队决策
+  const teamSummaries = useMemo(() => {
+    return TEAMS.map((info, i) => {
+      const r = REAL_ROSTER[i];
+      if (!r) return { ovr: 75, stars: '', payroll: 0, capTag: '' };
+      const sorted = [...r.players].sort((a, b) => b.o - a.o);
+      const top5 = sorted.slice(0, 5);
+      const ovr = top5.length ? Math.round(top5.reduce((s, p) => s + p.o, 0) / top5.length) : 75;
+      const stars = sorted.slice(0, 2).map((p) => `${p.n.split('·').pop()} ${p.o}`).join(' · ');
+      const payroll = r.players.reduce((s, p) => s + salaryFor(p.o), 0);
+      const capTag = payroll > TAX_LINE ? '超税线' : payroll > SALARY_CAP ? '帽上' : '有空间';
+      return { ovr, stars, payroll, capTag };
+    });
+  }, []);
+
+  const fmtDate = (ms?: number) => (ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '');
 
   const pickTeam = (teamId: number) => {
     setChosenTeam(teamId);
@@ -103,36 +67,52 @@ export function TitleScreen({ api }: { api: GameApi }) {
   };
 
   const startNew = (coach: StyleOption) => {
-    if (chosenTeam == null) return;
-    const seed = Math.floor(Math.random() * 1_000_000_000);
-    const l = createRealLeague(seed);
-    l.userTeamId = chosenTeam;
-    applyTeamStyle(l, teamStyle);
-    applyCoachStyle(l, coach.id as 'iron' | 'locker' | 'brand');
-    api.startNew(l);
-  };
-
-  const doContinue = async () => {
-    if (busy) return;
+    if (chosenTeam == null || busy) return;
     setBusy(true);
-    const ok = await api.continueGame();
-    setBusy(false);
-    if (!ok) setErr('没有找到可继续的存档');
+    setTimeout(() => {
+      try {
+        const seed = Math.floor(Math.random() * 1_000_000_000);
+        const l = createRealLeague(seed);
+        l.userTeamId = chosenTeam;
+        applyTeamStyle(l, teamStyle);
+        applyCoachStyle(l, coach.id as 'iron' | 'locker' | 'brand');
+        api.startNew(l, targetSlot);
+      } finally {
+        setBusy(false);
+      }
+    }, 10);
   };
 
-  const doNew = () => {
-    if (api.hasSave && !armNew) {
-      setArmNew(true);
-      if (armTimerRef.current) window.clearTimeout(armTimerRef.current);
-      armTimerRef.current = window.setTimeout(() => setArmNew(false), 2500);
+  const doContinue = async (slotName?: string) => {
+    if (busy) return;
+    setErr(null);
+    setBusy(true);
+    const ok = slotName ? await api.loadSlot(slotName) : await api.continueGame();
+    setBusy(false);
+    if (!ok) setErr(api.loadError || '没有找到可继续的存档');
+  };
+
+  const doNewInSlot = (slot: string) => {
+    if (slotMap.has(slot)) {
+      setConfirmOverwriteSlot(slot);
       return;
     }
-    if (armTimerRef.current) window.clearTimeout(armTimerRef.current);
-    setArmNew(false);
-    setStage('guide'); // v2.7.0：先进"新手看规则 / 老手直接开始"分流页
+    setTargetSlot(slot);
+    setStage('guide');
   };
 
-  // 背景（所有子页面共用）
+  const doNewAutoSlot = () => {
+    const empty = SAVE_SLOTS.find((s) => !slotMap.has(s));
+    if (empty) {
+      setTargetSlot(empty);
+      setStage('guide');
+      return;
+    }
+    // 三个槽位全满 → 提示覆盖最近最少用（最后一个）
+    const oldest = api.slots.filter((s) => SAVE_SLOTS.includes(s.name as typeof SAVE_SLOTS[number])).slice(-1)[0]?.name ?? 'slot1';
+    setConfirmOverwriteSlot(oldest);
+  };
+
   const bg = (
     <>
       <div className="title-bg" style={{ backgroundImage: `url(${srcs[0]})`, opacity: active === 0 ? 1 : 0 }} />
@@ -141,32 +121,30 @@ export function TitleScreen({ api }: { api: GameApi }) {
     </>
   );
 
-  // ① 规则分流：新手看规则 / 老手直接选队
   if (stage === 'guide') {
     return (
       <div className="pick-screen">
         {bg}
         <div className="pick-head">
           <button className="btn" onClick={() => setStage('menu')}>← 返回</button>
-          <div className="pick-title">开始之前</div>
+          <div className="pick-title">开始之前 · {SLOT_LABEL[targetSlot] ?? targetSlot}</div>
         </div>
         <div className="guide-grid">
           <button className="guide-card" onClick={() => setStage('rules')}>
             <div className="gc-icon">📖</div>
             <div className="gc-name">我是新手</div>
-            <div className="gc-desc">先看一遍完整规则：赛季流程 · 工资帽 · 交易 · 选秀 · 阵容轮换</div>
+            <div className="gc-desc">查看完整规则后再选队</div>
           </button>
           <button className="guide-card" onClick={() => setStage('pick')}>
             <div className="gc-icon">⚡</div>
             <div className="gc-name">我玩过</div>
-            <div className="gc-desc">跳过规则，直接选择球队开始</div>
+            <div className="gc-desc">直接选择球队开始</div>
           </button>
         </div>
       </div>
     );
   }
 
-  // ② 规则全文
   if (stage === 'rules') {
     return (
       <div className="pick-screen rules-screen">
@@ -191,6 +169,22 @@ export function TitleScreen({ api }: { api: GameApi }) {
   }
 
   if (stage === 'pick') {
+    const renderTeamCard = (t: (typeof TEAMS)[number], id: number, confClass: string, confLabel: string) => {
+      const sum = teamSummaries[id];
+      return (
+        <button className={`team-card ${confClass}`} key={t.abbr} onClick={() => pickTeam(id)}>
+          <TeamLogo abbr={t.abbr} size="md" />
+          <div className="tc-top">
+            <span className="tc-abbr">{t.abbr}</span>
+            <span className="tc-ovr">战力 {sum.ovr}</span>
+          </div>
+          <span className="tc-name">{t.city} {t.name}</span>
+          <span className="tc-stars">{sum.stars}</span>
+          <span className="tc-cap">薪资 {money(sum.payroll)} · {sum.capTag}</span>
+          <span className={`tc-conf ${confClass}`}>{confLabel}</span>
+        </button>
+      );
+    };
     return (
       <div className="pick-screen">
         {bg}
@@ -201,27 +195,11 @@ export function TitleScreen({ api }: { api: GameApi }) {
         <div className="pick-scroll">
           <div className="conf-sec-title east">🏀 东部联盟</div>
           <div className="team-grid">
-            {TEAMS.filter((t) => t.conf === 'EAST').map((t, i) => (
-              <button className="team-card" key={t.abbr} onClick={() => pickTeam(i)}>
-                <TeamLogo abbr={t.abbr} size="md" />
-                <span className="tc-abbr">{t.abbr}</span>
-                <span className="tc-name">{t.city} {t.name}</span>
-                <span className="tc-city">{t.en}</span>
-                <span className="tc-conf conf-east">东部</span>
-              </button>
-            ))}
+            {TEAMS.filter((t) => t.conf === 'EAST').map((t, i) => renderTeamCard(t, i, 'conf-east', '东部'))}
           </div>
           <div className="conf-sec-title west">🔥 西部联盟</div>
           <div className="team-grid">
-            {TEAMS.filter((t) => t.conf === 'WEST').map((t, i) => (
-              <button className="team-card" key={t.abbr} onClick={() => pickTeam(15 + i)}>
-                <TeamLogo abbr={t.abbr} size="md" />
-                <span className="tc-abbr">{t.abbr}</span>
-                <span className="tc-name">{t.city} {t.name}</span>
-                <span className="tc-city">{t.en}</span>
-                <span className="tc-conf conf-west">西部</span>
-              </button>
-            ))}
+            {TEAMS.filter((t) => t.conf === 'WEST').map((t, i) => renderTeamCard(t, 15 + i, 'conf-west', '西部'))}
           </div>
         </div>
       </div>
@@ -236,7 +214,7 @@ export function TitleScreen({ api }: { api: GameApi }) {
       <div className="pick-screen culture-screen">
         {bg}
         <div className="pick-head">
-          <button className="btn" onClick={() => setStage(isStyle ? 'pick' : 'style')}>← 返回{isStyle ? '选队' : '球队风格'}</button>
+          <button className="btn" disabled={busy} onClick={() => setStage(isStyle ? 'pick' : 'style')}>← 返回{isStyle ? '选队' : '球队风格'}</button>
           <div className="pick-title">
             {isStyle ? '选择球队风格' : '选择执教风格'}{t ? `（${t.city} ${t.name}）` : ''}
           </div>
@@ -246,6 +224,7 @@ export function TitleScreen({ api }: { api: GameApi }) {
             <button
               className="culture-card"
               key={c.id}
+              disabled={busy}
               onClick={() => (isStyle ? pickTeamStyle(c) : startNew(c))}
             >
               <div className="cc-icon">{c.icon}</div>
@@ -254,31 +233,116 @@ export function TitleScreen({ api }: { api: GameApi }) {
             </button>
           ))}
         </div>
+        {busy && <div className="busy-tip">⏳ 正在生成联赛赛程，请稍候…</div>}
       </div>
     );
   }
 
+  const displaySlots = [
+    ...SAVE_SLOTS,
+    ...(slotMap.has('auto') ? ['auto'] : []),
+  ];
+
   return (
     <div className="title-screen">
       {bg}
-      <div className="title-card">
-        <div className="title-logo">🏀</div>
-        <h1 className="title-name">NBA 经理</h1>
+      <div className="title-card wide">
+        <div className="title-hero">
+          <div className="title-logo">🏀</div>
+          <h1 className="title-name">NBA 经理</h1>
+        </div>
         <div className="menu-stack">
           {api.hasSave && (
-            <button className="menu-btn primary" disabled={busy} onClick={doContinue}>
-              ▶ 继续游戏
+            <button className="menu-btn primary" disabled={busy} onClick={() => void doContinue()}>
+              ▶ 继续最近存档
             </button>
           )}
-          <button className="menu-btn" disabled={busy} onClick={doNew}>
-            {api.hasSave && armNew ? '再点一次确认新建（会覆盖当前存档）' : '✨ 开始新游戏'}
-          </button>
+          <div className="menu-sub-actions">
+            <button className="menu-btn" disabled={busy} onClick={doNewAutoSlot}>
+              ✨ 开始新游戏
+            </button>
+            <button className="menu-btn ghost" disabled={busy} onClick={onOpenRules}>
+              📖 玩法规则
+            </button>
+          </div>
         </div>
-        <div className="save-line">
-          {fmtTime ? `上次自动保存：${fmtTime}` : '暂无存档'}
+
+        <div className="slot-list">
+          {displaySlots.map((slotName) => {
+            const item = slotMap.get(slotName);
+            const m = item?.meta;
+            return (
+              <div className={`slot-row ${item ? 'used' : 'empty'}`} key={slotName}>
+                <div className="slot-main">
+                  <div className="slot-name">{SLOT_LABEL[slotName] ?? slotName}</div>
+                  {item ? (
+                    <div className="slot-info">
+                      {m ? (
+                        <>
+                          <TeamLogo abbr={m.teamAbbr} size="xs" />
+                          <b>{m.teamName}</b>
+                          <span>第 {m.season} 季 · {m.win}-{m.loss} · {m.offseason ? '休赛期' : `第 ${m.day} 天`}</span>
+                        </>
+                      ) : (
+                        <span>已保存进度</span>
+                      )}
+                      <span className="dim">{fmtDate(item.mtime)}</span>
+                    </div>
+                  ) : (
+                    <div className="slot-info dim">空存档位</div>
+                  )}
+                </div>
+                <div className="slot-actions">
+                  {item ? (
+                    <>
+                      <button className="btn primary sm" disabled={busy} onClick={() => void doContinue(slotName)}>继续</button>
+                      {slotName !== 'auto' && (
+                        <button className="btn sm" disabled={busy} onClick={() => doNewInSlot(slotName)}>覆盖</button>
+                      )}
+                      <button className="btn danger sm" disabled={busy} onClick={() => setConfirmDeleteSlot(slotName)}>删除</button>
+                    </>
+                  ) : (
+                    <button className="btn sm" disabled={busy} onClick={() => doNewInSlot(slotName)}>在此开档</button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
-        {err && <div className="error-line">{err}</div>}
+
+        {(err || api.loadError) && <div className="error-line">{err || api.loadError}</div>}
       </div>
+
+      {confirmOverwriteSlot && (
+        <ConfirmModal
+          title="覆盖存档"
+          message={`确定在「${SLOT_LABEL[confirmOverwriteSlot] ?? confirmOverwriteSlot}」开新档并覆盖现有进度吗？`}
+          confirmText="覆盖并开新档"
+          danger
+          onCancel={() => setConfirmOverwriteSlot(null)}
+          onConfirm={() => {
+            const s = confirmOverwriteSlot;
+            setConfirmOverwriteSlot(null);
+            setTargetSlot(s);
+            setStage('guide');
+          }}
+        />
+      )}
+
+      {confirmDeleteSlot && (
+        <ConfirmModal
+          title="删除存档"
+          message={`确定永久删除「${SLOT_LABEL[confirmDeleteSlot] ?? confirmDeleteSlot}」吗？此操作无法撤销。`}
+          confirmText="确认删除"
+          danger
+          onCancel={() => setConfirmDeleteSlot(null)}
+          onConfirm={() => {
+            const s = confirmDeleteSlot;
+            setConfirmDeleteSlot(null);
+            void api.deleteSlot(s);
+          }}
+        />
+      )}
     </div>
   );
 }

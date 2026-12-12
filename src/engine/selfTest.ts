@@ -2,14 +2,15 @@
 // 验证：名单结构、比分分布、全季推进、季后赛、赛季奖项、休赛期（FA/AI交易）、存档迁移
 import { createLeague, createRealLeague, repositionPlayer, bodyKeys, genRookie, genDraftClass, genFreeAgent, TEAM_STYLES, COACH_STYLES, applyTeamStyle, applyCoachStyle, assignTags, calcOvr, SKILL_KEYS, genSkills, POS_SEC, valueOvr } from './gen';
 import { simulateGame, bondMods, teamEffMods } from './sim';
-import { simDay, runPlayoffRound, simPlayoffGame, playoffChampion, evaluateTrade, applyTrade, standings, leaders, nextGameOf, playedCount, migrateSave, teamStrength, pickValue, tradeValue, ROSTER_MAX, payrollOf, SALARY_CAP, TAX_LINE, refreshPlayoffPlaceholders, tryAITradeOfferToUser, acceptTradeOffer, rejectTradeOffer, pickLabel, lotteryOrder, rookieScaleSalary, searchTrades, searchTradeTargets, GP_CAP, GP_TRADE_TOLERANCE, teamPhase, phaseLabel, phasePlayerWeight, phasePickWeight, phaseValue, tradeEff } from './league';
+import { simDay, runPlayoffRound, simPlayoffGame, playoffChampion, evaluateTrade, applyTrade, standings, leaders, nextGameOf, playedCount, migrateSave, teamStrength, pickValue, tradeValue, ROSTER_MAX, payrollOf, SALARY_CAP, TAX_LINE, HARD_CAP, refreshPlayoffPlaceholders, tryAITradeOfferToUser, acceptTradeOffer, rejectTradeOffer, pickLabel, lotteryOrder, rookieScaleSalary, searchTrades, searchTradeTargets, GP_CAP, GP_TRADE_TOLERANCE, teamPhase, phaseLabel, phasePlayerWeight, phasePickWeight, phaseValue, tradeEff } from './league';
 import { computeSeasonAwards, computeFinalsMVP } from './awards';
 import { rollPostGameEvent, resolveTeamEvent } from './events';
-import type { Player } from './types';
+import { SAVE_VERSION, type Player } from './types';
 import {
   beginOffseason, settleFreeAgency, simulateOffseasonAI, simulateAIOffseasonTrades,
-  finishOffseason, cutPlayer, askFor, signFreeAgentNow, agePlayer, growthPointsFor, timeCoefOf, agingPenaltyOf, spendPoint, autoDistribute, recalcOvr,
+  finishOffseason, cutPlayer, askFor, signFreeAgentNow, agePlayer, growthPointsFor, potCeiling, timeCoefOf, agingPenaltyOf, spendPoint, autoDistribute, recalcOvr,
   draftComplete, draftIsUserTurn, draftPickUser, draftRemaining, draftFastToUserPick,
+  resolveUserExpiring, resolveAllUserExpiring,
 } from './offseason';
 import { mulberry32 } from './rng';
 import type { LeagueState } from './types';
@@ -112,7 +113,8 @@ function runOffseasonFlow(l: LeagueState, tag: string, offerTest: boolean): void
         .filter((x) => x.conf === t.conf)
         .sort((a, b) => (b.win - b.loss) - (a.win - a.loss) || b.win - a.win);
       const eighth = sameConf[7];
-      const farBehind = gp >= 40 && !!eighth && eighth.id !== t.id && eighth.win - t.win >= 10;
+      const gb = eighth ? ((eighth.win - eighth.loss) - (t.win - t.loss)) / 2 : 0;
+      const farBehind = gp >= 40 && !!eighth && eighth.id !== t.id && gb >= 8;
       let want: string;
       if (farBehind) {
         want = 'rebuild';
@@ -135,7 +137,7 @@ function runOffseasonFlow(l: LeagueState, tag: string, offerTest: boolean): void
       return gp >= 20 && t.win / gp < 0.20 && teamPhase(t, l) !== 'rebuild';
     });
     ok(badLo.length === 0, `${tag} 胜率 < 20% 直接判重建（异常 ${badLo.length}）`);
-    // v1.0.1 专项：打满 40 场且落后本分区第 8 名 ≥10 个胜场 → 必须是重建
+    // 40 场后胜场差落后第 8 名 ≥8 场 → 重建
     const badFar = l.teams.filter((t) => {
       const gp = t.win + t.loss;
       if (gp < 40) return false;
@@ -143,9 +145,10 @@ function runOffseasonFlow(l: LeagueState, tag: string, offerTest: boolean): void
         .filter((x) => x.conf === t.conf)
         .sort((a, b) => (b.win - b.loss) - (a.win - a.loss) || b.win - a.win);
       const e8 = sc[7];
-      return !!e8 && e8.id !== t.id && e8.win - t.win >= 10 && teamPhase(t, l) !== 'rebuild';
+      const gb = e8 ? ((e8.win - e8.loss) - (t.win - t.loss)) / 2 : 0;
+      return !!e8 && e8.id !== t.id && gb >= 8 && teamPhase(t, l) !== 'rebuild';
     });
-    ok(badFar.length === 0, `${tag} 40 场后落后第 8 名 ≥10 胜场 → 重建（异常 ${badFar.length}）`);
+    ok(badFar.length === 0, `${tag} 40 场后落后第 8 名 ≥8 胜场差 → 重建（异常 ${badFar.length}）`);
     const young = { age: 22, exp: 1, ovr: 72, potential: 10, salary: 500 } as Player;
     const vet = { age: 32, exp: 9, ovr: 85, potential: 6, salary: 3000 } as Player;
     ok(phasePlayerWeight(young, 'rebuild') > phasePlayerWeight(young, 'contender'), `${tag} 年轻球员在重建队更值钱`);
@@ -394,29 +397,31 @@ function run(): void {
       p.stats.min = mpg * 50;
       return p;
     };
-    // 时间系数表
-    ok(timeCoefOf(mkP(24, 8, 4)) === 0.8, '出场<5min 系数 0.8');
-    ok(timeCoefOf(mkP(24, 8, 7)) === 0.9, '5-10min 系数 0.9');
-    ok(timeCoefOf(mkP(24, 8, 12)) === 1, '10-15min 系数 1');
-    ok(timeCoefOf(mkP(24, 8, 17)) === 1.1, '15-20min 系数 1.1');
-    ok(timeCoefOf(mkP(24, 8, 23)) === 1.2, '20-25min 系数 1.2');
-    ok(timeCoefOf(mkP(24, 8, 30)) === 1.3, '25+min 系数 1.3');
-    // 加点总量：24 岁 pot8 ×3 ×1.2 ≈ 29；27 岁 ×2 ×1.2 ≈ 19；38 岁 0
+    // 时间系数表（v1.1.0 收敛多赛季膨胀）
+    ok(timeCoefOf(mkP(24, 8, 4)) === 0.4, '出场<5min 系数 0.4');
+    ok(timeCoefOf(mkP(24, 8, 7)) === 0.65, '5-10min 系数 0.65');
+    ok(timeCoefOf(mkP(24, 8, 12)) === 0.85, '10-15min 系数 0.85');
+    ok(timeCoefOf(mkP(24, 8, 17)) === 1.0, '15-20min 系数 1.0');
+    ok(timeCoefOf(mkP(24, 8, 23)) === 1.1, '20-25min 系数 1.1');
+    ok(timeCoefOf(mkP(24, 8, 30)) === 1.2, '25+min 系数 1.2');
+    // 加点总量：潜力曲线 + 潜力上限（24岁 pot8 > 27岁 pot8 > 0；达潜力上限不再涨；38岁 0）
     const g24 = growthPointsFor(mkP(24, 8, 22));
     const g27 = growthPointsFor(mkP(27, 8, 22));
     const g38 = growthPointsFor(mkP(38, 8, 30));
+    const pCap = mkP(23, 6, 30); pCap.ovr = potCeiling(6);
     console.log(`  加点量：24岁 pot8 → ${g24} 点 / 27岁 → ${g27} 点 / 38岁 → ${g38} 点`);
-    ok(g24 === 29, `18-25 黄金期 ×3（${g24}）`);
-    ok(g27 === 19, `26-29 稳步期 ×2（${g27}）`);
-    ok(g38 === 0, '30+ 无加点');
-    // 老将衰减：30-32 每季 -2 点；以技能总和下降断言（ovr 取整可能不变）
+    ok(g24 >= 18 && g24 <= 35, `18-24 黄金期加成合理（${g24}）`);
+    ok(g27 > 0 && g27 < g24, `25-28 稳步期低于黄金期（${g27} < ${g24}）`);
+    ok(growthPointsFor(pCap) === 0, `到达潜力上限(${potCeiling(6)})后不再涨点`);
+    ok(g38 === 0, '29+ 无加点');
+    // 老将衰减：30-31 每季 -4 / 32-33 -9 / 34-35 -15 / 36+ -22
     const oldP = mkP(30, 8, 30);
     oldP.skills = JSON.parse(JSON.stringify(oldP.skills));
     const sumBefore = SKILL_KEYS.reduce((s, k) => s + oldP.skills[k], 0);
     agePlayer(mulberry32(5), oldP, null);
     const sumAfter = SKILL_KEYS.reduce((s, k) => s + oldP.skills[k], 0);
     ok(sumAfter < sumBefore, `30 岁老将每季衰减（技能总 ${sumBefore}→${sumAfter}）`);
-    ok(agingPenaltyOf(mkP(31)) === 2 && agingPenaltyOf(mkP(34)) === 4 && agingPenaltyOf(mkP(38)) === 6, '衰减档位 2/4/6');
+    ok(agingPenaltyOf(mkP(31)) === 4 && agingPenaltyOf(mkP(33)) === 9 && agingPenaltyOf(mkP(35)) === 15 && agingPenaltyOf(mkP(38)) === 22, '衰减档位 4/9/15/22');
     ok(agingPenaltyOf(mkP(25)) === 0, '成长期无衰减');
     // 加点操作：spendPoint 消耗点数、技能 +1、总评重算；autoDistribute 清零
     const g24p = mkP(24, 8, 22);
@@ -429,17 +434,23 @@ function run(): void {
     ok(g24p.ovr >= ovrS, `加点后总评不回退（${ovrS}→${g24p.ovr}）`);
     autoDistribute(mulberry32(7), g24p);
     ok(g24p.points === 0, 'autoDistribute 清零（AI 兜底分配）');
-    // v2.1 自动分配规则：优先加到突出能力、单项 ≤90
+    // 动态单项上限：pot10 可达 97，pot7 上限 89
     const ap = mkP(22, 10, 30);
     ap.skills = JSON.parse(JSON.stringify(ap.skills));
-    // 构造 3 项突出（88）+ 其余 55
     for (const k of SKILL_KEYS) ap.skills[k] = 55;
-    ap.skills.three = 88; ap.skills.mid = 87; ap.skills.dr = 86;
-    ap.points = 40;
+    ap.skills.three = 91; ap.skills.mid = 90; ap.skills.dr = 89;
+    ap.points = 30;
     autoDistribute(mulberry32(9), ap);
-    ok(ap.skills.three === 90 && ap.skills.mid === 90 && ap.skills.dr === 90, `优先加突出能力至 90 封顶（three88→${ap.skills.three} mid87→${ap.skills.mid} dr86→${ap.skills.dr}）`);
+    ok(ap.skills.three === 97 && ap.skills.mid === 97 && ap.skills.dr >= 95, `pot10 动态上限 97（three→${ap.skills.three} mid→${ap.skills.mid} dr→${ap.skills.dr}）`);
     ok(ap.points === 0, 'autoDistribute 清空全部点数');
-    ok(SKILL_KEYS.every((k) => ap.skills[k] <= 90), '自动分配单项不超过 90');
+    ok(SKILL_KEYS.every((k) => ap.skills[k] <= 97), '自动分配单项不超过 pot10 上限 97');
+    const apLow = mkP(22, 7, 30);
+    apLow.skills = JSON.parse(JSON.stringify(apLow.skills));
+    for (const k of SKILL_KEYS) apLow.skills[k] = 55;
+    apLow.skills.three = 88;
+    apLow.points = 10;
+    autoDistribute(mulberry32(9), apLow);
+    ok(apLow.skills.three === 89, `pot7 单项封顶 89（three→${apLow.skills.three}）`);
     // recalcOvr：技能变化 → 真实名单基准制（baseOvr+增量）
     const rp = mkP(24, 8, 22);
     rp.baseOvr = 93; rp.baseSkills = JSON.parse(JSON.stringify(rp.skills));
@@ -1177,13 +1188,14 @@ function run(): void {
     const t1 = pl.teams[0];
     const pg = [...t1.players].find((p) => p.pos === 'PG')!;
     const pgOvrBefore = pg.ovr;
+    const pgPasBefore = pg.attrs.pas;
     const sec = pg.secPos; // PG 的副位 = SG
     ok(sec === 'SG', 'PG 默认副位 SG（相邻位置）');
     // 合法：PG → SG（主副互换）
     const res = repositionPlayer(t1, pg.id, 'SG');
     ok(res.moved.id === pg.id && pg.pos === 'SG' && pg.secPos === 'PG', '拖到副位：主副互换成功');
     ok(res.swapped == null, '双位置规则：不与其他球员交换');
-    ok(pg.ovr !== pgOvrBefore, `换位后 OVR 适配变化（${pgOvrBefore}→${pg.ovr}）`);
+    ok(pg.attrs.pas !== pgPasBefore && Math.abs(pg.ovr - pgOvrBefore) <= 2, `换位后属性按位置适配且不白嫖 OVR（${pgOvrBefore}→${pg.ovr}，pas ${pgPasBefore}→${pg.attrs.pas}）`);
     const posSet = new Set(t1.players.map((p) => p.pos));
     ok(posSet.size === 5, '换位后五位置仍齐全');
     // 非法：拖到第三位置（C）应拒绝
@@ -1478,6 +1490,150 @@ function runReal(): void {
   ok(l.season >= 2, '进入第二季');
   const all2 = [...l.teams.flatMap((t) => t.players)];
   console.log('次季球员数', all2.length, '；35岁+', all2.filter((p) => p.age >= 35).length, '人；fa 真实残余:', faReal.map((p) => p.name).join('/') || '已签或退役');
+
+  // ---------- v1.1.0 深度回归（迁移 / 6犯 / <5人 / 冷静期 / 降帽 / 死薪水 / 到期决策 / 5 赛季王朝）----------
+  console.log('== v1.1.0 深度回归与 5 赛季王朝仿真 ==');
+  {
+    // 1) SAVE_VERSION = 12 迁移补字段
+    const v11 = JSON.parse(JSON.stringify(createRealLeague(seed + 8101))) as LeagueState;
+    v11.version = 11;
+    delete (v11 as Partial<LeagueState>).userExpiring;
+    for (const t of v11.teams) {
+      delete (t as { deadCap?: number }).deadCap;
+      for (const p of t.players) {
+        delete (p as { tradeLockUntilDay?: number }).tradeLockUntilDay;
+        delete (p as { awardsHistory?: unknown[] }).awardsHistory;
+      }
+    }
+    migrateSave(v11);
+    ok(v11.version === SAVE_VERSION && SAVE_VERSION === 12, `migrate 升级至 SAVE_VERSION=${SAVE_VERSION}`);
+    ok(v11.teams.every((t) => t.deadCap === 0), 'migrate 补全 deadCap = 0');
+    ok(Array.isArray(v11.userExpiring), 'migrate 补全 userExpiring');
+    ok(v11.teams[0].players.every((p) => p.tradeLockUntilDay === 0 && Array.isArray(p.awardsHistory)), 'migrate 补全 tradeLockUntilDay 与 awardsHistory');
+
+    // 2) 6 犯上限 + <5 名健康球员防护
+    const sgL = createRealLeague(seed + 8102);
+    const ta = sgL.teams[0], tb = sgL.teams[1];
+    // 仅留 5 名健康球员上场，其余设为短期伤停
+    for (let i = 5; i < ta.players.length; i++) ta.players[i].injury = { type: '轮休', games: 3 };
+    const out = simulateGame(ta, tb, mulberry32(seed + 8103), false);
+    const maxPf = Math.max(...(out.result.awayBox ?? []).map((b) => b.pf), ...(out.result.homeBox ?? []).map((b) => b.pf));
+    ok(!Number.isNaN(out.result.awayScore) && !Number.isNaN(out.result.homeScore) && out.result.awayScore > 0 && out.result.homeScore > 0, `5 人残阵模拟正常完赛（${out.result.awayScore}:${out.result.homeScore}）`);
+    ok(maxPf <= 6, `单场最高犯规数 ≤ 6（实测 ${maxPf}）`);
+
+    // 3) 25 天交易冷静期 + HARD_CAP 降帽豁免
+    const trL = createRealLeague(seed + 8104);
+    trL.userTeamId = 0;
+    const meT = trL.teams[0];
+    const aiT = trL.teams[1];
+    const faCheap = [...trL.freeAgents].sort((a, b) => askFor(a) - askFor(b))[0];
+    if (meT.players.length >= ROSTER_MAX) {
+      const drop = [...meT.players].sort((a, b) => a.ovr - b.ovr)[0];
+      cutPlayer(trL, drop.id);
+    }
+    const signRes = signFreeAgentNow(trL, 0, faCheap.id, 1, Math.max(300, askFor(faCheap)));
+    ok(signRes.ok, `自由球员签约成功用于冷静期测试：${signRes.note}`);
+    ok((faCheap.tradeLockUntilDay ?? 0) === trL.day + 25, `新签球员冷静期 = 当前天+25（${faCheap.tradeLockUntilDay}）`);
+    const targetAi = [...aiT.players].sort((a, b) => a.ovr - b.ovr)[0];
+    const coolRes = evaluateTrade(trL, 0, 1, [faCheap.id], [targetAi.id], [], []);
+    ok(!coolRes.accept && coolRes.reason.includes('冷静期'), `冷静期内交易被拦截：${coolRes.reason}`);
+    trL.day += 25;
+    const coolExpired = evaluateTrade(trL, 0, 1, [faCheap.id], [targetAi.id], [], []);
+    ok(!coolExpired.reason.includes('冷静期'), '25 天冷静期结束后不再因冷静期受阻');
+
+    // 超土豪线大额降帽豁免（net savings >= 100 万）
+    const hcL = createRealLeague(seed + 8105);
+    hcL.userTeamId = 0;
+    const hcMe = hcL.teams[0], hcAi = hcL.teams[1];
+    hcMe.players[0].salary = 12000;
+    while (payrollOf(hcMe) <= HARD_CAP) hcMe.players[1].salary += 1000;
+    const bigExpensive = hcMe.players[0];
+    const cheapAi = [...hcAi.players].sort((a, b) => a.salary - b.salary)[0];
+    const dumpRes = evaluateTrade(hcL, 0, 1, [bigExpensive.id], [cheapAi.id], [], []);
+    ok(!dumpRes.reason.includes('2 亿美元硬顶'), `超土豪线大额降帽交易不受硬顶拦截（${dumpRes.reason}）`);
+
+    // 4) 裁员 50% 死薪水 + 到期自主续约 + 休赛期清空过期报价
+    const offL = createRealLeague(seed + 8106);
+    offL.userTeamId = 0;
+    const uMe = offL.teams[0];
+    const cutCand = [...uMe.players].sort((a, b) => a.ovr - b.ovr)[0];
+    const cutSal = cutCand.salary;
+    const expDead = Math.round(cutSal * 0.5);
+    const basePay = payrollOf(uMe);
+    ok(cutPlayer(offL, cutCand.id), '裁员成功');
+    ok((uMe.deadCap ?? 0) === expDead, `裁员计入 50% 死薪水（${uMe.deadCap} vs 预期 ${expDead}）`);
+    ok(payrollOf(uMe) === basePay - cutSal + expDead, 'payrollOf 计入 deadCap');
+    const expTarget = uMe.players.find((p) => p.age <= 26) ?? uMe.players[0];
+    expTarget.contractYears = 1;
+    offL.tradeOffers = [{ id: 99, fromTeamId: 1, givePids: [uMe.players[1].id], wantPids: [offL.teams[1].players[0].id], givePickIdx: [], wantPickIdx: [], note: '旧报价', day: offL.day, year: offL.year }];
+    while (offL.day < offL.totalDays) simDay(offL);
+    beginOffseason(offL);
+    ok(Array.isArray(offL.userExpiring) && offL.userExpiring.some((p) => p.id === expTarget.id), 'beginOffseason 生成玩家到期名单');
+    const expBefore = offL.userExpiring!.length;
+    if (expBefore > 0) {
+      const firstExp = offL.userExpiring![0];
+      resolveUserExpiring(offL, firstExp.id, false);
+      ok(offL.userExpiring!.length === expBefore - 1, 'resolveUserExpiring 放走后从待处理列表移除');
+    }
+    resolveAllUserExpiring(offL, 'auto');
+    ok((offL.userExpiring?.length ?? 0) === 0, 'resolveAllUserExpiring 清空待处理到期球员');
+    draftComplete(offL);
+    ok((offL.tradeOffers?.length ?? 0) === 0, 'draftComplete 清空旧 AI 报价');
+    finishOffseason(offL);
+    ok((offL.teams[0].deadCap ?? 0) === 0, 'finishOffseason 跨季清零 deadCap');
+
+    // 5) 10 赛季连续王朝仿真（AI/玩家全季 + 季后赛 + 休赛期闭环 + 长线生态均衡）
+    const dyn = createRealLeague(seed + 9110);
+    dyn.userTeamId = 0;
+    const mvpIds: number[] = [];
+    let maxAstLead = 0;
+    for (let sy = 1; sy <= 10; sy++) {
+      while (dyn.day < dyn.totalDays) simDay(dyn);
+      fullPlayoffs(dyn);
+      const astLead = leaders(dyn, 'ast', 20, false)[0]?.value ?? 0;
+      if (astLead > maxAstLead) maxAstLead = astLead;
+      if (dyn.awards?.mvp?.playerId != null) mvpIds.push(dyn.awards.mvp.playerId);
+      beginOffseason(dyn);
+      resolveAllUserExpiring(dyn, 'auto');
+      draftComplete(dyn);
+      simulateOffseasonAI(dyn);
+      simulateAIOffseasonTrades(dyn);
+      finishOffseason(dyn);
+      const dMe = dyn.teams[dyn.userTeamId];
+      while (dMe.players.length > ROSTER_MAX) {
+        const droppable = [...dMe.players].sort((a, b) => a.ovr - b.ovr).find((p) => dMe.players.filter((q) => q.pos === p.pos).length > 1);
+        if (!droppable || !cutPlayer(dyn, droppable.id)) break;
+      }
+      ok(dyn.freeAgents.length <= 120, `S${sy} 休赛期后自由市场 ≤ 120（${dyn.freeAgents.length}）`);
+    }
+    ok(dyn.season === 11, `10 赛季王朝仿真推进至第 11 季（实测 ${dyn.season}）`);
+    const all10 = dyn.teams.flatMap((t) => t.players);
+    const n90 = all10.filter((p) => p.ovr >= 90).length;
+    const n85 = all10.filter((p) => p.ovr >= 85).length;
+    const n80 = all10.filter((p) => p.ovr >= 80).length;
+    const gen90 = all10.filter((p) => !p.face && p.ovr >= 90).length;
+    const gen85 = all10.filter((p) => !p.face && p.ovr >= 85).length;
+    const pays10 = dyn.teams.map((t) => payrollOf(t));
+    const overTax10 = pays10.filter((x) => x > TAX_LINE).length;
+    const overHard10 = pays10.filter((x) => x > HARD_CAP).length;
+    const faStar85 = dyn.freeAgents.filter((p) => p.ovr >= 85).length;
+    const badNums = all10.filter((p) => !Number.isFinite(p.ovr) || !Number.isFinite(p.salary));
+    const hasAwardsHist = all10.some((p) => (p.awardsHistory?.length ?? 0) > 0);
+    const uniqueMvps = new Set(mvpIds).size;
+    console.log(`  10 赛季后生态（第 ${dyn.season} 季）：总人数 ${all10.length} · 90+:${n90} · 85+:${n85} · 80+:${n80} · 新秀90+:${gen90}/85+:${gen85} · >Tax:${overTax10} >Hard:${overHard10} · FA85+:${faStar85} · 助攻王峰值:${maxAstLead.toFixed(1)} · 不同MVP:${uniqueMvps}`);
+    ok(badNums.length === 0, '10 赛季后无任何 NaN/异常数值');
+    ok(dyn.teams.every((t) => t.players.length >= 13 && t.players.length <= ROSTER_MAX), '10 赛季后每队均保持 13-15 人');
+    ok(n90 >= 5 && n90 <= 45, `10 赛季后超巨数量均衡（≥90 为 ${n90} 人，预期 5-45）`);
+    ok(n80 <= 210, `10 赛季后 80+ 球员未膨胀（${n80} ≤ 210）`);
+    ok(gen90 >= 2 && gen85 >= 15, `10 赛季后新生代接棒（新秀 90+=${gen90} ≥2, 85+=${gen85} ≥15）`);
+    ok(overTax10 <= 12 && overHard10 <= 3, `10 赛季后薪资空间健康（>Tax:${overTax10} ≤12, >Hard:${overHard10} ≤3）`);
+    ok(faStar85 === 0, `10 赛季后无 85+ 巨星滞留自由市场（实测 ${faStar85}）`);
+    ok(maxAstLead >= 7.5, `助攻王产量真实（峰值 ${maxAstLead.toFixed(1)} ≥ 7.5）`);
+    ok(uniqueMvps >= 3, `10 季至少 3 位不同球员夺得 MVP（实测 ${uniqueMvps} 位）`);
+    ok(dyn.history.length === 10 && dyn.history.every((h) => !!h.mvpName && !!h.finalsMvpName), '荣誉殿堂完整记录 10 季 MVP/FMVP 姓名');
+    ok(hasAwardsHist, '10 赛季累计后球员 awardsHistory 已有荣誉记载');
+  }
+
   console.log(`== 全部通过 ==（失败数 ${fails}）`);
   if (fails > 0) process.exit(1);
 }

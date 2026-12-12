@@ -9,13 +9,8 @@ export function posDepth(team: Team, pos: Pos): Player[] {
   return team.players.filter((p) => p.pos === pos);
 }
 
-// 球员在队内某位置的第几名（0 开始），不在则 -1
-export function depthIndexOf(team: Team, player: Player): number {
-  return posDepth(team, player.pos).indexOf(player);
-}
-
 // ---------- 轮换休息窗口表：每分钟该位置由第几深度打 ----------
-// 每位置两个休息窗口（错开），窗口内由第一替补顶上（12 分钟）；首发约 36 分钟
+// 常规赛每位置两个 6 分钟休息窗口（首发 ~36 分钟 / 替补 ~12 分钟）；季后赛收紧为两个 4 分钟窗口（~40 / ~8 分钟）
 const REST: Record<Pos, [number, number][]> = {
   PG: [[8, 14], [30, 36]],
   SG: [[9, 15], [29, 35]],
@@ -23,26 +18,20 @@ const REST: Record<Pos, [number, number][]> = {
   PF: [[7, 13], [31, 37]],
   C: [[11, 17], [30, 36]],
 };
+const REST_POFF: Record<Pos, [number, number][]> = {
+  PG: [[9, 13], [31, 35]],
+  SG: [[10, 14], [30, 34]],
+  SF: [[11, 15], [29, 33]],
+  PF: [[8, 12], [32, 36]],
+  C: [[11, 15], [31, 35]],
+};
 
-function restWindow(pos: Pos, minute: number): number {
-  const wins = REST[pos];
+function restWindow(pos: Pos, minute: number, poff = false): number {
+  const wins = (poff ? REST_POFF : REST)[pos];
   for (let w = 0; w < 2; w++) {
     if (minute >= wins[w][0] && minute < wins[w][1]) return w;
   }
   return -1;
-}
-
-// 该位置在 minute 分钟该上的球员（考虑垃圾时间）
-export function playerAt(team: Team, pos: Pos, minute: number, garbage: boolean): Player {
-  const list = posDepth(team, pos);
-  const w = restWindow(pos, minute);
-  if (w < 0) return list[0] ?? list[list.length - 1]; // 首发
-  const sub = list[1] ?? list[0]; // 第一替补打全部休息时间（约 12 分钟/场）
-  if (garbage && list.length > 3) {
-    const g = list[3 + Math.floor(minute / 2) % Math.max(1, list.length - 3)];
-    return g ?? sub;
-  }
-  return sub;
 }
 
 // ---------- 比赛 ----------
@@ -84,16 +73,11 @@ function scorePm(
   for (const p of defLine) box(def, p).pm -= pts;
 }
 
-// ---------- v2.3.0 队内战术地位（进攻第一/第二选择）----------
-// 真实 NBA 的进攻资源高度向核心集中（球队第一人 ~19-22 次出手，角色球员 ~8-11 次），
-// 而此前的权重只看位置与 OVR 线性值 → 全队出手过于平均（文班亚马 11.5 次 < 队友 13.6 次）。
-// ⚠️ 用 WeakMap 以 Team 对象为键：新开档/读档会创建全新 Team 对象 → 缓存自动失效。
-//    （早期版本用 team.id 作键，重开一局时会命中上一局的缓存 → 加成给错球员）
-// 直接扫描确定队内 OVR 前二（每队仅 ~15 人，比字符串键缓存更快且绝不会因同总评交易/二当家变动而失效）
-function coreBoost(team: Team, p: Player): number {
+// ---------- 队内战术地位（场上五人的进攻第一/第二选择）----------
+function coreBoost(onCourt: Player[], p: Player): number {
   let topId = -1, topOvr = -1;
   let secId = -1, secOvr = -1;
-  for (const q of team.players) {
+  for (const q of onCourt) {
     if (q.ovr > topOvr || (q.ovr === topOvr && q.id < topId)) {
       secId = topId; secOvr = topOvr;
       topId = q.id; topOvr = q.ovr;
@@ -101,10 +85,6 @@ function coreBoost(team: Team, p: Player): number {
       secId = q.id; secOvr = q.ovr;
     }
   }
-  // 系数标定依据（真实 2025-26 赛季场均得分 vs 引擎实测）：
-  //   文班亚马 24.3 → 24.9 · 塔图姆 26.8 → 27.0 · 库里 24.5 → 24.8 · 布克 25.6 → 24.3
-  //   字母哥 30.4 → 27.3 · 约基奇 29.6 → 25.9 · 爱德华兹 27.6 → 24.9
-  // （本引擎的回合模型比真实比赛更"平均主义"，需要用较高的集中度系数补偿）
   if (p.id === topId) return 2.5;
   if (p.id === secId) return 1.2;
   return 1;
@@ -117,26 +97,22 @@ function possession(
   def: Side,
   offLine: Player[],
   defLine: Player[],
-  secondChance: boolean,
-  offEff = 0, // v1.2 球队气质：进攻侧命中率增量（正）
-  defEff = 0  // v1.2 球队气质：防守侧命中率增量（负值 = 降低对手命中）
+  offEff = 0, // 进攻侧命中率增量（正）
+  defEff = 0  // 防守侧命中率增量（负值 = 降低对手命中）
 ): void {
-  // 持球人：组织能力 × 位置加权 × 能力权重（v2.2 前场 SF/PF/C 更多球权 + 能力球员更多球权；
-  // 自定义球权权重与 PlayCall 发起人仍绝对优先）
-  // v2.3.0：位置差异进一步缩小、球星权重加大——此前 C 的 posW 只有 0.85，
-  // 导致文班亚马（OVR 97）这类内线核心持球份额被后卫挤占。
-  const posW: Record<Pos, number> = { PG: 0.95, SG: 0.9, SF: 1.0, PF: 1.0, C: 0.98 };
-  // 能力球员获得更多球权（75 能力 = 1.0，90 = 1.33，97 = 1.48，60 = 0.67；clamp 0.60-1.75）
+  if (!offLine.length || !defLine.length) return;
+  const posW: Record<Pos, number> = { PG: 1.55, SG: 1.05, SF: 0.82, PF: 0.68, C: 0.64 };
   const ability = (p: Player) => clamp(1 + (p.ovr - 75) * 0.022, 0.6, 1.75);
   const initPos = off.team.initiator;
-  const usageCustom = offLine.some((p) => p.usage != null);
-  const playCustom = usageCustom || initPos !== 'PG';
+  const hasCustomInit = initPos !== 'PG';
+  const hasCustomUsage = offLine.some((p) => p.usage != null);
   const hw: number[] = offLine.map((p) => {
-    let w = Math.pow(p.attrs.pas / 70, 2) * posW[p.pos] * ability(p);
-    if (p.usage != null) w *= 0.35 + p.usage * 0.13; // 自定义球权权重（相对值：5 ≈ 组织默认档）
-    if (playCustom) {
-      if (p.pos === initPos) w *= 2.6;               // 战术发起人优先拿球
-      else if (p.usage == null) w *= 0.85;           // 其余无自定义者相对让渡
+    let w = Math.pow(p.attrs.pas / 70, 3.0) * posW[p.pos] * ability(p);
+    if (p.usage != null) w *= 0.35 + p.usage * 0.13;
+    else if (hasCustomUsage) w *= 0.9;
+    if (hasCustomInit) {
+      if (p.pos === initPos) w *= 2.6;
+      else if (p.usage == null) w *= 0.85;
     }
     return w;
   });
@@ -152,8 +128,10 @@ function possession(
     const hl = box(off, handler);
     hl.tov++;
     if (rng() < 0.45) {
-      // 抢断：防守方防守强的球员更可能
-      const dw = defLine.map((p) => Math.pow(p.attrs.def / 70, 2) + p.attrs.ath * 0.004);
+      // 抢断：防守能力 + 运动能力 + 拼劲（hustle）
+      const dw = defLine.map((p) =>
+        Math.max(0.05, Math.pow(p.attrs.def / 70, 2) + p.attrs.ath * 0.004 + ((p.body?.hustle ?? 70) - 70) * 0.002)
+      );
       const ds = dw.reduce((a, b) => a + b, 0);
       let rr = rng() * ds; let di = 0;
       for (let i = 0; i < defLine.length; i++) { rr -= dw[i]; if (rr <= 0) { di = i; break; } }
@@ -162,39 +140,28 @@ function possession(
     return;
   }
 
-  // 出手者：持球人直接投，或传给队友（v2.2 前场接球倾向提升 + 能力加权）
-  // v2.3.0：C 的接球出手倾向由 0.8 提到 1.0（内线核心不再被位置压制成"队内第 3 选择"）
+  // 出手者：持球人直接投，或传给队友
   let shooter: Player;
-  if (rng() < 0.35) {
+  if (rng() < 0.32 || offLine.length < 2) {
     shooter = handler;
   } else {
     const others = offLine.filter((p) => p !== handler);
-    const tend: Record<Pos, number> = { PG: 0.7, SG: 0.9, SF: 1.0, PF: 1.0, C: 1.0 };
-    // v2.3.0：出手权按「位置倾向 × 投射威胁 × 能力^1.4」分配——此前能力只线性加权，
-    // 导致球星级内线与角色球员出手数几乎一样（文班亚马 11.5 次 < 队友瓦塞尔 13.6 次）。
-    // v2.6.4 修复：自定义球权（usage）此前**只作用于"谁持球"**，不影响"谁出手"——
-    //   于是"把中锋球权拉满、其他位置压低"只改变了带球人，出手数几乎不变（用户反馈）。
-    //   现在把同一个 usage 系数也乘到接球出手权重上；留空（未自定义）者恒为 1，
-    //   所以默认比赛与全部既有基线完全不受影响。
+    const tend: Record<Pos, number> = { PG: 0.68, SG: 0.88, SF: 1.02, PF: 1.04, C: 1.04 };
     const uw = (p: Player) => (p.usage != null ? 0.35 + p.usage * 0.13 : 1);
-    const w2 = others.map((p) => tend[p.pos] * (0.8 + p.attrs.three / 180) * Math.pow(ability(p), 1.4) * coreBoost(off.team, p) * uw(p));
+    const w2 = others.map((p) => tend[p.pos] * (0.8 + p.attrs.three / 180) * Math.pow(ability(p), 1.4) * coreBoost(offLine, p) * uw(p));
     const s2 = w2.reduce((a, b) => a + b, 0);
     let rr = rng() * s2; let oi = 0;
     for (let i = 0; i < others.length; i++) { rr -= w2[i]; if (rr <= 0) { oi = i; break; } }
     shooter = others[oi];
   }
 
-  // 投篮类型概率：三分 / 内线 / 中投（现代三分时代）
-  // v2.3.0：三分倾向改为「位置基准 + 个人三分能力」共同决定（此前纯位置表：
-  //   C 固定 0.1 → 文班亚马/约基奇这类空间型内线几乎不出手三分，得分被严重低估：
-  //   实测文班三分出手占比仅 5%，而真实约 40%）。
-  //   pull = 三分能力相对于联盟均值（45-77 区间）的拉满程度。
+  // 投篮类型概率：三分 / 内线 / 中投
   const p3Base: Record<Pos, number> = { PG: 0.38, SG: 0.40, SF: 0.30, PF: 0.14, C: 0.08 };
   const p3Max: Record<Pos, number> = { PG: 0.66, SG: 0.68, SF: 0.62, PF: 0.52, C: 0.48 };
   const posIn: Record<Pos, number> = { PG: 0.12, SG: 0.13, SF: 0.28, PF: 0.6, C: 0.76 };
   const pull = clamp((shooter.attrs.three - 45) / 32, 0, 1);
   let p3 = p3Base[shooter.pos] + (p3Max[shooter.pos] - p3Base[shooter.pos]) * pull;
-  if (shooter === handler) p3 *= 0.82; // 持球干拔三分更少
+  if (shooter === handler) p3 *= 0.82;
   p3 = clamp(p3, 0.02, 0.72);
   const pIn = clamp(posIn[shooter.pos] + (shooter.attrs.inside - 70) * 0.003, 0.05, 0.88);
 
@@ -211,23 +178,42 @@ function possession(
     ? defLine.reduce((a, b) => (a.attrs.def + (a.height - 78) * 1.2 > b.attrs.def + (b.height - 78) * 1.2 ? a : b))
     : (defLine.find((p) => p.pos === shooter.pos) ?? defLine[0]);
 
-  // 命中率：攻方属性 - 守方属性 + 类型基准
+  // 空间拉扯：外线射手群（three≥75）影响内线终结效率
+  const shooters = offLine.filter((p) => p.attrs.three >= 75).length;
+  const spacingAdj = shotType === 'inside'
+    ? (shooters <= 1 ? -0.015 : shooters >= 3 ? 0.012 : 0)
+    : 0;
+
+  // 体能衰减（body.stamina）：当场出战超 34 分钟时，体能不足会小幅拖累手感
+  const curMin = (box(off, shooter).min || 0) * 0.245;
+  const stam = shooter.body?.stamina ?? 75;
+  const fatigueAdj = curMin > 34
+    ? -Math.min(0.025, ((curMin - 34) / 10) * ((100 - stam) / 100) * 0.025)
+    : 0;
+
+  // 命中率：攻方属性 - 守方属性 + 空间/体能 + 球队气质
   const defAdj = (defender.attrs.def - 70) * 0.0052 + (shooter.height - defender.height > 5 ? -0.015 : 0);
   const offAdj =
     shotType === 'three' ? (shooter.attrs.three - 70) * 0.0048 :
     shotType === 'mid' ? (shooter.attrs.mid - 70) * 0.005 :
     (shooter.attrs.inside - 70) * 0.004 + (shooter.attrs.ath - 70) * 0.0015;
   const baseMake: Record<string, number> = { three: 0.33, mid: 0.49, inside: 0.62 };
-  let makeP = baseMake[shotType] + offAdj - defAdj + (secondChance ? 0.08 : 0) + offEff + defEff;
+  let makeP = baseMake[shotType] + offAdj - defAdj + spacingAdj + fatigueAdj + offEff + defEff;
   makeP = clamp(makeP, 0.03, 0.8);
 
-  // 投篮犯规 → 罚球（不记投篮出手）
+  // 投篮犯规 → 罚球（真正采用 skills.ft；仅最后一罚不中才争抢篮板）
   const foulP = shotType === 'three' ? 0.06 : shotType === 'mid' ? 0.1 : 0.17;
   if (rng() < foulP) {
     const nFT = shotType === 'three' ? 3 : 2;
-    const ftP = clamp(0.775 + (shooter.attrs.mid - 70) * 0.002, 0.55, 0.93);
+    const ftSkill = shooter.skills?.ft ?? shooter.attrs.mid;
+    const ftP = clamp(0.77 + (ftSkill - 70) * 0.003, 0.50, 0.94);
     let made = 0;
-    for (let i = 0; i < nFT; i++) if (rng() < ftP) made++;
+    let lastMissed = false;
+    for (let i = 0; i < nFT; i++) {
+      const hit = rng() < ftP;
+      if (hit) made++;
+      lastMissed = !hit;
+    }
     const sb = box(off, shooter);
     sb.fta += nFT; sb.ftm += made; sb.pts += made;
     box(def, defender).pf++;
@@ -235,27 +221,39 @@ function possession(
       addScore(off, made);
       scorePm(off, def, offLine, defLine, made);
     }
-    if (made < nFT) {
-      reboundAfterMiss(rng, off, def, offLine, defLine, true, nFT - made);
+    if (lastMissed) {
+      reboundAfterMiss(rng, off, def, offLine, defLine, true);
     }
     return;
   }
 
-  // 盖帽判定（近筐出手；NBA 口径：被盖帽记作一次投失）
+  // 盖帽判定（近筐出手；被盖帽记作投失，65% 防守方收板，35% 进攻方抢回并补篮）
   const rimFactor = shotType === 'inside' ? 1 : shotType === 'mid' ? 0.2 : 0;
   const blkP = rimFactor * clamp(0.12 + (defender.attrs.def - 70) * 0.003 + (defender.height - shooter.height) * 0.012 - (shooter.attrs.ath - 70) * 0.001, 0.015, 0.3);
   if (rng() < blkP) {
     const sb = box(off, shooter);
     sb.fga++;
-    if (shotType === 'three') sb.tpa++;
     const db = box(def, defender);
-    db.blk++; db.dr++; db.reb++;
+    db.blk++;
+    if (rng() < 0.65) {
+      db.dr++; db.reb++;
+    } else {
+      const orb = weightedBy(rng, offLine, (x) => Math.max(0.1, Math.pow(x.attrs.reb / 70, 1.5) + ((x.body?.hustle ?? 70) - 70) * 0.004));
+      const pb = box(off, orb);
+      pb.or++; pb.reb++;
+      const putP = clamp(0.45 + (orb.attrs.inside - 70) * 0.005, 0.15, 0.68);
+      pb.fga++;
+      if (rng() < putP) {
+        pb.fgm++; pb.pts += 2;
+        addScore(off, 2);
+        scorePm(off, def, offLine, defLine, 2);
+      }
+    }
     return;
   }
 
   const madeShot = rng() < makeP;
   const sb = box(off, shooter);
-  // fga/fgm 用 NBA 口径：fgm 含三分命中
   sb.fga++;
   if (shotType === 'three') sb.tpa++;
   if (madeShot) {
@@ -268,52 +266,52 @@ function possession(
     const pts = shotType === 'three' ? 3 : 2;
     addScore(off, pts);
     scorePm(off, def, offLine, defLine, pts);
-    // 助攻：接球投命中记给持球人；持球人自投得分小概率记队友
     const astP =
       shooter === handler
         ? (shotType === 'three' ? 0.5 : shotType === 'mid' ? 0.3 : 0.2)
         : (shotType === 'three' ? 0.92 : shotType === 'mid' ? 0.8 : 0.6);
-    if (rng() < astP) {
+    if (rng() < astP && offLine.length >= 2) {
       if (shooter === handler) {
         const mates = offLine.filter((p) => p !== shooter);
-        box(off, mates[Math.floor(rng() * mates.length)]).ast++;
+        const aw = mates.map((p) => Math.max(0.05, Math.pow(p.attrs.pas / 65, 2.5) * (p.pos === 'PG' ? 1.5 : 1)));
+        const asum = aw.reduce((a, b) => a + b, 0);
+        let ar = rng() * asum;
+        let ai = 0;
+        for (let i = 0; i < mates.length; i++) { ar -= aw[i]; if (ar <= 0) { ai = i; break; } }
+        box(off, mates[ai]).ast++;
       } else {
         box(off, handler).ast++;
       }
     }
   } else {
-    reboundAfterMiss(rng, off, def, offLine, defLine, false, 0);
+    reboundAfterMiss(rng, off, def, offLine, defLine, false);
   }
 }
 
-// 投失后的篮板与二次进攻（v2.1 系数下调：进攻板概率基线 0.19→0.165、篮板差影响
-// 0.0026→0.0022、球员吸附权重 2.2→1.5——高篮板球员吸附下降，篮板分布更平均、总量微降）
+// 投失后的篮板与二次进攻（含拼劲 hustle 加成；罚球前板也可直接补篮）
 function reboundAfterMiss(
-  rng: Rng, off: Side, def: Side, offLine: Player[], defLine: Player[],
-  isFT: boolean, _ftLeft: number
+  rng: Rng, off: Side, def: Side, offLine: Player[], defLine: Player[], isFT: boolean
 ): void {
   const offReb = offLine.reduce((a, p) => a + p.attrs.reb, 0) / offLine.length;
   const defReb = defLine.reduce((a, p) => a + p.attrs.reb, 0) / defLine.length;
-  let orP = 0.165 + (offReb - 70) * 0.0022 - (defReb - 70) * 0.0022 + (isFT ? -0.08 : 0);
+  let orP = 0.165 + (offReb - 70) * 0.0022 - (defReb - 70) * 0.0022 + (isFT ? -0.06 : 0);
   orP = clamp(orP, 0.05, 0.30);
   if (rng() < orP) {
-    const p = weightedBy(rng, offLine, (x) => Math.pow(x.attrs.reb / 70, 1.5));
+    const p = weightedBy(rng, offLine, (x) => Math.max(0.1, Math.pow(x.attrs.reb / 70, 1.5) + ((x.body?.hustle ?? 70) - 70) * 0.004));
     const pb = box(off, p);
     pb.or++; pb.reb++;
-    if (!isFT) {
-      // 二次进攻：直接补篮一次
-      const makeP = clamp(0.5 + (p.attrs.inside - 70) * 0.005 + (p.attrs.ath - 70) * 0.001 - 0.05, 0.15, 0.72);
-      pb.fga++;
-      if (rng() < makeP) {
-        pb.fgm++; pb.pts += 2;
-        addScore(off, 2);
-        scorePm(off, def, offLine, defLine, 2);
-      } else {
-        reboundAfterMiss(rng, off, def, offLine, defLine, false, 0);
-      }
+    // 二次进攻：直接补篮一次
+    const makeP = clamp(0.5 + (p.attrs.inside - 70) * 0.005 + (p.attrs.ath - 70) * 0.001 - (isFT ? 0.07 : 0.05), 0.15, 0.72);
+    pb.fga++;
+    if (rng() < makeP) {
+      pb.fgm++; pb.pts += 2;
+      addScore(off, 2);
+      scorePm(off, def, offLine, defLine, 2);
+    } else {
+      reboundAfterMiss(rng, off, def, offLine, defLine, false);
     }
   } else {
-    const p = weightedBy(rng, defLine, (x) => Math.pow(x.attrs.reb / 70, 1.5));
+    const p = weightedBy(rng, defLine, (x) => Math.max(0.1, Math.pow(x.attrs.reb / 70, 1.5) + ((x.body?.hustle ?? 70) - 70) * 0.004));
     const db = box(def, p);
     db.dr++; db.reb++;
   }
@@ -384,26 +382,29 @@ function available(list: Player[]): Player[] {
 const ADJ_POS: Record<Pos, Pos[]> = {
   PG: ['SG', 'SF'], SG: ['PG', 'SF'], SF: ['SG', 'PF'], PF: ['SF', 'C'], C: ['PF', 'SF'],
 };
-function depthList(team: Team, pos: Pos, taken?: Set<number>): Player[] {
-  const own = available(posDepth(team, pos)).filter((p) => !taken?.has(p.id));
+function depthList(team: Team, pos: Pos, taken?: Set<number>, lines?: Map<number, BoxLine>): Player[] {
+  const notFouledOut = (p: Player) => !lines || (lines.get(p.id)?.pf ?? 0) < 6;
+  const own = available(posDepth(team, pos)).filter((p) => !taken?.has(p.id) && notFouledOut(p));
   if (own.length >= 2) return own;
-  // v2.4.0：先向相邻位置借人；相邻位置也无人可用（伤病潮/深度不足）时扩大到全部位置。
-  //   借人时**替补优先**——否则首发会被拉来兼職（实测：CLE 的 PG 被交易成独苗后，
-  //   首发 SG 米切尔兼职打 PG 替补，场均变成 43.7 分钟）。
-  const pickFrom = (list: Pos[]) => {
+  // 借人时优先借相邻位置中实力最强的可用替补（depth >= 1），不足再借首发或其它位置
+  const pickFrom = (list: Pos[], allowStarters = false) => {
     const extra: { p: Player; depth: number }[] = [];
     for (const adj of list) {
       available(posDepth(team, adj)).forEach((p, i) => {
-        if (!taken?.has(p.id) && !own.includes(p)) extra.push({ p, depth: i });
+        if (!taken?.has(p.id) && !own.includes(p) && notFouledOut(p) && (allowStarters || i >= 1)) {
+          extra.push({ p, depth: i });
+        }
       });
     }
-    extra.sort((a, b) => b.depth - a.depth); // 深度大的（替补/边缘）优先借
+    extra.sort((a, b) => b.p.ovr - a.p.ovr || a.depth - b.depth);
     return extra.map((x) => x.p);
   };
-  const near = pickFrom(ADJ_POS[pos]);
+  const near = pickFrom(ADJ_POS[pos], false);
   if (near.length) return [...own, ...near];
-  const anyPos = pickFrom(['PG', 'SG', 'SF', 'PF', 'C'].filter((k) => k !== pos) as Pos[]);
-  return anyPos.length ? [...own, ...anyPos] : own;
+  const anySub = pickFrom(['PG', 'SG', 'SF', 'PF', 'C'].filter((k) => k !== pos) as Pos[], false);
+  if (anySub.length) return [...own, ...anySub];
+  const anyHealthy = pickFrom(['PG', 'SG', 'SF', 'PF', 'C'].filter((k) => k !== pos) as Pos[], true);
+  return anyHealthy.length ? [...own, ...anyHealthy] : own;
 }
 
 export function manualRotation(team: Team): boolean {
@@ -483,18 +484,27 @@ export function manualStarter(team: Team, pos: Pos): Player | undefined {
   return best;
 }
 
-// 每分钟场上阵容（手动模式查"每分钟排班表"，自动模式沿用休息窗口）
-function sideLineup(team: Team, minute: number, diff: number, lines?: Map<number, BoxLine>, unit = 1): Player[] {
-  const garbage = Math.abs(diff) >= 14 && minute >= 40;
+// 每分钟场上阵容（含 6 犯毕业、加时最佳五人、季后赛紧轮换与缺人兜底）
+function sideLineup(team: Team, minute: number, diff: number, lines?: Map<number, BoxLine>, poff = false): Player[] {
+  const isOt = minute >= 48;
+  const garbage = !isOt && (poff ? Math.abs(diff) >= 18 && minute >= 42 : Math.abs(diff) >= 14 && minute >= 40);
   const POS5: Pos[] = ['PG', 'SG', 'SF', 'PF', 'C'];
-  if (manualRotation(team)) {
+  const notFouledOut = (p: Player) => !lines || (lines.get(p.id)?.pf ?? 0) < 6;
+  const out: Player[] = [];
+  const taken = new Set<number>();
+
+  if (isOt) {
+    // 加时赛：始终派各位置最佳健康未毕业球员（手动模式不再锁死第 48 分钟）
+    for (const pos of POS5) {
+      const cand = depthList(team, pos, taken, lines)[0];
+      if (cand) { out.push(cand); taken.add(cand.id); }
+    }
+  } else if (manualRotation(team)) {
     const m = Math.max(0, Math.min(47, minute));
-    const taken = new Set<number>();
-    const out: Player[] = [];
     for (const pos of POS5) {
       let pick: Player | undefined;
       if (garbage) {
-        const list = available(posDepth(team, pos)).filter((p) => !taken.has(p.id));
+        const list = available(posDepth(team, pos)).filter((p) => !taken.has(p.id) && notFouledOut(p));
         if (list.length) {
           const third = list.filter((p) => Math.max(0, targetMinutes(p, team)) === 0);
           const pool = third.length ? third : list;
@@ -503,32 +513,45 @@ function sideLineup(team: Team, minute: number, diff: number, lines?: Map<number
       } else {
         const plan = rotationPlan(team, pos);
         const cand = plan[m];
-        if (cand && !taken.has(cand.id)) pick = cand;
+        if (cand && !taken.has(cand.id) && notFouledOut(cand)) pick = cand;
       }
-      // 某位置全员伤停时从相邻位置借替补，防止手动轮换出现 4 打 5
-      if (!pick) {
-        const fb = depthList(team, pos, taken);
-        pick = fb[0];
-      }
+      if (!pick) pick = depthList(team, pos, taken, lines)[0];
       if (pick) { out.push(pick); taken.add(pick.id); }
     }
-    return out;
-  }
-  const positions: Pos[] = ['PG', 'SG', 'SF', 'PF', 'C'];
-  const out: Player[] = [];
-  const taken = new Set<number>();
-  for (const pos of positions) {
-    const list = depthList(team, pos, taken);
-    let pick: Player | undefined;
-    const w = restWindow(pos, minute);
-    if (w < 0) pick = list[0];
-    else pick = list[1] ?? list[0];
-    if (garbage && list.length > 3) {
-      const gIdx = 3 + (Math.floor(minute / 2) % (list.length - 3));
-      pick = list[gIdx];
+  } else {
+    for (const pos of POS5) {
+      const list = depthList(team, pos, taken, lines);
+      let pick: Player | undefined;
+      const w = restWindow(pos, minute, poff);
+      if (w < 0) pick = list[0];
+      else pick = list[1] ?? list[0];
+      if (garbage && list.length > 3) {
+        const gIdx = 3 + (Math.floor(minute / 2) % (list.length - 3));
+        pick = list[gIdx];
+      }
+      if (!pick && list.length) pick = list[0];
+      if (pick) { out.push(pick); taken.add(pick.id); }
     }
-    if (!pick && list.length) pick = list[0];
-    if (pick) { out.push(pick); taken.add(pick.id); }
+  }
+
+  // 防极端伤病潮 / 6 犯满潮：凑足 5 人绝不 4 打 5 崩溃
+  if (out.length < 5) {
+    const restHealthy = available(team.players)
+      .filter((p) => !taken.has(p.id))
+      .sort((a, b) => Number(notFouledOut(b)) - Number(notFouledOut(a)) || b.ovr - a.ovr);
+    for (const p of restHealthy) {
+      if (out.length >= 5) break;
+      out.push(p); taken.add(p.id);
+    }
+  }
+  if (out.length < 5) {
+    const restInj = [...team.players]
+      .filter((p) => !taken.has(p.id))
+      .sort((a, b) => (a.injury?.games ?? 99) - (b.injury?.games ?? 99) || b.ovr - a.ovr);
+    for (const p of restInj) {
+      if (out.length >= 5) break;
+      out.push(p); taken.add(p.id);
+    }
   }
   return out;
 }
@@ -550,11 +573,11 @@ export interface TeamMods {
   def: number;
 }
 
-// v1.3 羁绊：同队同风格标签 ≥2 人组成羁绊，人数越多效果越强
-// （每多 1 名同标签队友 +0.12pp 进攻、+0.06pp 防守；4 人及以上按 5 人档封顶 0.48pp）
+// 羁绊：统计健康前 10 核心轮换同标签人数（2 人起生效，最高按 4 人封顶）
 export function bondMods(team: Team): { off: number; def: number } {
+  const active = available(team.players).sort((a, b) => b.ovr - a.ovr).slice(0, 10);
   const cnt: Record<string, number> = {};
-  for (const p of team.players) {
+  for (const p of active) {
     if (!p.tags) continue;
     for (const t of p.tags) cnt[t] = (cnt[t] ?? 0) + 1;
   }
@@ -562,40 +585,40 @@ export function bondMods(team: Team): { off: number; def: number } {
   let def = 0;
   for (const n of Object.values(cnt)) {
     if (n >= 2) {
-      const k = Math.min(n - 1, 3) * 0.0012;
+      const k = Math.min(n - 1, 3) * 0.0025;
       off += k;
-      def += k * 0.5;
+      def += k * 0.6;
     }
   }
-  return { off, def };
+  return { off: Math.min(0.015, off), def: Math.min(0.010, def) };
 }
 
 // 由球队气质计算比赛加成：
-// - 化学(chem)：进攻加成，季后赛 ×1.6（化学反应提升季后赛表现）
-// - 纪律(disc)：防守加成，常规赛权重更高（稳定性、减少爆冷）
-// - 粉丝(fans)：主场加成基线 30%（客场 10%）× 相对粉丝系数（主场的粉丝默认 +30%）
-// - v1.3/v2.0 球队风格（style：youth 青年战力 / star 球星战力）+ 执教风格（coachStyle：iron 季后赛防守 / brand 主场粉丝加成提升）
-// - v1.3 羁绊 bondMods（同标签 ≥2 人组队加成）
+// - 主场保底加成 + 粉丝差（小市场主场仍有正收益）
+// - 化学反应 / 球队纪律 / 商业价值均进入实战系数
 export function teamEffMods(team: Team, isHome: boolean, poff: boolean, avgFans: number): TeamMods {
   const style = team.style;
   const coach = team.coachStyle;
   const rel = clamp(team.fans / Math.max(1, avgFans), 0.5, 1.5);
-  const homeBase = coach === 'brand' ? 0.36 : 0.30;              // 商业价值（执教）：主场粉丝加成 30% → 36%
-  const fan = (isHome ? homeBase : 0.10) * (rel - 1) * 0.05;   // ±0.75pp（主场）/±0.25pp（客场）
-  const chem = (team.chemistry - 50) * (poff ? 0.0011 : 0.0007); // ±5.5pp / ±3.5pp（满差）
-  const disc = (team.discipline - 50) * (poff ? 0.0003 : 0.0007); // ±1.5pp / ±3.5pp（满差）
+  const homeBase = coach === 'brand' ? 0.36 : 0.30;
+  const baseHca = isHome ? 0.012 : 0;
+  const fan = baseHca + (isHome ? homeBase : 0.10) * (rel - 1) * 0.025;
+  const brandMod = (team.brand - 50) * 0.00025;
+  const chem = (team.chemistry - 50) * (poff ? 0.0008 : 0.0005);
+  const disc = (team.discipline - 50) * (poff ? 0.0003 : 0.0005);
   const bond = bondMods(team);
-  let off = fan + chem + bond.off;
+  const active = available(team.players).sort((a, b) => b.ovr - a.ovr).slice(0, 10);
+  let off = fan + brandMod + chem + bond.off;
   let def = -disc - bond.def;
   if (style === 'youth') {
-    const young = team.players.filter((p) => p.age <= 29).length; // 青春风暴：29 岁以下战力小加成
-    off += young * 0.0004;
+    const young = active.filter((p) => p.age <= 29).length;
+    off += Math.min(0.008, young * 0.0012);
   } else if (style === 'star') {
-    const stars = team.players.filter((p) => p.ovr >= 90).length; // 球星成色：90+ 球星战力小加成
-    off += stars * 0.0005;
+    const stars = active.filter((p) => p.ovr >= 90).length;
+    off += Math.min(0.0075, stars * 0.0025);
   }
-  if (coach === 'iron' && poff) {
-    def -= 0.001; // 铁血手腕：季后赛防守加成
+  if (coach === 'iron') {
+    def -= poff ? 0.008 : 0.004;
   }
   return { off, def };
 }
@@ -609,8 +632,6 @@ export function simulateGame(
   injurySeed?: number,
   mods?: { away: TeamMods | null; home: TeamMods | null; poff?: boolean }
 ): GameOutcome {
-  // v0.3.7 伤病判定使用独立 rng 流（injurySeed 由联赛层按 day/场次提供），
-  // 不消耗比赛主 rng → 无伤病发生时比赛序列与旧版本完全一致（冻结基线可保）。
   const irng = mulberry32(injurySeed ?? 0x9e3779b9);
   const injuries = [
     ...pregameInjury(awayTeam, irng),
@@ -619,15 +640,15 @@ export function simulateGame(
 
   const away = newSide(awayTeam);
   const home = newSide(homeTeam);
-  // v1.2 球队气质系数（不传 mods 时 = 零加成，保持旧调用/基线行为）
   const awayMods = mods?.away ?? { off: 0, def: 0 };
   const homeMods = mods?.home ?? { off: 0, def: 0 };
+  const isPoff = Boolean(mods?.poff || accumulate === 'playoff');
 
   const paceAvg = (awayTeam.pace + homeTeam.pace) / 2;
   const awayT = Math.max(80, Math.round(paceAvg + gauss(rng) * 3));
   const homeT = Math.max(80, Math.round(paceAvg + gauss(rng) * 3));
-  const totalSeq = awayT + homeT;
-  const unit = (totalSeq * 5) / 240; // 每回合原始计数 ≈ 1 分钟（手动轮换目标换算用）
+  // 保持偶数回合，主客队常规时间进攻次数完全对等
+  const totalSeq = Math.max(160, Math.round((awayT + homeT) / 2) * 2);
   const offFirst = rng() < 0.5;
 
   let seq = 0;
@@ -637,36 +658,37 @@ export function simulateGame(
     const off = isAwayOff ? away : home;
     const def = isAwayOff ? home : away;
     minute = Math.min(47, Math.floor((seq * 48) / totalSeq));
-    const offLine = sideLineup(off.team, minute, off.score - def.score, off.lines, unit);
-    const defLine = sideLineup(def.team, minute, def.score - off.score, def.lines, unit);
-    // 在场分钟累计
+    const offLine = sideLineup(off.team, minute, off.score - def.score, off.lines, isPoff);
+    const defLine = sideLineup(def.team, minute, def.score - off.score, def.lines, isPoff);
     for (const p of offLine) box(off, p).min++;
     for (const p of defLine) box(def, p).min++;
     possession(
-      rng, off, def, offLine, defLine, false,
+      rng, off, def, offLine, defLine,
       (isAwayOff ? awayMods : homeMods).off,
       (isAwayOff ? homeMods : awayMods).def
     );
     seq++;
   }
 
-  // 加时（最多 3 个；每个加时 5 分钟 ≈ 常规 48 分钟总回合数的 5/48 = paceAvg / 4.8）
+  // 加时（最多 3 个；偶数回合保证球权均等）
   let ot = 0;
+  let totalPoss = totalSeq;
   while (away.score === home.score && ot < 3) {
     ot++;
-    const otTotal = Math.max(12, Math.round(paceAvg / 4.8));
+    const otTotal = Math.max(12, Math.round(paceAvg / 4.8 / 2) * 2);
+    totalPoss += otTotal;
     let oi = 0;
     while (oi < otTotal) {
       const isAwayOff = offFirst ? oi % 2 === 0 : oi % 2 === 1;
       const off = isAwayOff ? away : home;
       const def = isAwayOff ? home : away;
-      const m = 47 + Math.floor((oi * 5) / otTotal);
-      const offLine = sideLineup(off.team, m, off.score - def.score, off.lines, unit);
-      const defLine = sideLineup(def.team, m, def.score - off.score, def.lines, unit);
+      const m = 48 + Math.floor((oi * 5) / otTotal);
+      const offLine = sideLineup(off.team, m, off.score - def.score, off.lines, isPoff);
+      const defLine = sideLineup(def.team, m, def.score - off.score, def.lines, isPoff);
       for (const p of offLine) box(off, p).min++;
       for (const p of defLine) box(def, p).min++;
       possession(
-        rng, off, def, offLine, defLine, false,
+        rng, off, def, offLine, defLine,
         (isAwayOff ? awayMods : homeMods).off,
         (isAwayOff ? homeMods : awayMods).def
       );
@@ -674,41 +696,48 @@ export function simulateGame(
     }
   }
   if (away.score === home.score) {
-    const winSide = rng() < 0.5 ? away : home;
-    const hero = [...winSide.team.players].sort((a, b) => b.ovr - a.ovr)[0];
+    const awayWins = rng() < 0.5;
+    const winSide = awayWins ? away : home;
+    const loseSide = awayWins ? home : away;
+    const winLine = sideLineup(winSide.team, 48, 0, winSide.lines, isPoff);
+    const loseLine = sideLineup(loseSide.team, 48, 0, loseSide.lines, isPoff);
+    const pool = available(winSide.team.players);
+    const hero = (winLine.length ? winLine : (pool.length ? pool : winSide.team.players))
+      .slice().sort((a, b) => b.ovr - a.ovr)[0];
     winSide.score++;
     if (hero) {
       const hb = box(winSide, hero);
       hb.fta++; hb.ftm++; hb.pts++;
+      scorePm(winSide, loseSide, winLine, loseLine, 1);
     }
   }
 
-  // 分钟换算：每队全场累计 ≈ totalSeq×5（每回合场上 5 人各 +1），折算到 240 分钟
-  const scale = (240 / (totalSeq * 5)) * 1.0;
+  // 分钟换算：常规 240 + 每个加时 25 分钟
+  const scale = (240 + ot * 25) / (totalPoss * 5);
   for (const line of away.lines.values()) {
     line.min = Math.round(line.min * scale);
-    // 分钟与出场数自洽：0 分钟 = DNP
   }
   for (const line of home.lines.values()) {
     line.min = Math.round(line.min * scale);
   }
 
-  // box → 赛季累计（一次性，防双计）
-  //   accumulate=true       → 常规赛统计（gp/stats）
-  //   accumulate='playoff'  → 季后赛独立统计（poGp/poStats，v2.5.0）
-  //   accumulate=false      → 不累计（热身/单场模拟）
   if (accumulate) {
     const playoff = accumulate === 'playoff';
     for (const side of [away, home]) {
-      // 首发：手动轮换 = 位置内目标分钟最高者；自动 = 队内各位置第 1 人
       const starterIds = new Set<number>();
       for (const pos of ['PG', 'SG', 'SF', 'PF', 'C'] as Pos[]) {
-        const f = manualRotation(side.team) ? manualStarter(side.team, pos) : side.team.players.find((q) => q.pos === pos);
+        const f = manualRotation(side.team)
+          ? manualStarter(side.team, pos)
+          : (side.team.players.find((q) => q.pos === pos && !(q.injury && q.injury.games > 0))
+            ?? side.team.players.find((q) => q.pos === pos));
         if (f) starterIds.add(f.id);
       }
       for (const p of side.team.players) {
         const l = side.lines.get(p.id)!;
-        if (l.min === 0 && l.fga === 0 && l.fta === 0 && l.pf === 0 && l.tov === 0) continue; // 未出场
+        if (
+          l.min === 0 && l.fga === 0 && l.fta === 0 && l.pf === 0 && l.tov === 0
+          && l.or === 0 && l.dr === 0 && l.ast === 0 && l.stl === 0 && l.blk === 0
+        ) continue; // 未出场
         if (playoff) p.poGp = (p.poGp ?? 0) + 1;
         else {
           p.gp++;

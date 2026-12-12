@@ -72,12 +72,20 @@ async function main() {
   };
 
   const log = (s) => console.log(s);
+  let smokeFails = 0;
+  const check = (cond, msg) => {
+    if (!cond) {
+      smokeFails++;
+      log('   ❌ 断言失败: ' + msg);
+    }
+    return !!cond;
+  };
 
   // 1) 等标题屏
   log('1. 等待标题屏...');
   const onTitle = await waitFor(`document.body.innerText.includes('开始新游戏')`);
   log(`   标题屏: ${onTitle ? 'OK' : '超时'}`);
-  if (!onTitle) { log('   当前界面: ' + (await bodyText()).slice(0, 300)); return; }
+  if (!check(onTitle, '标题屏超时')) { log('   当前界面: ' + (await bodyText()).slice(0, 300)); process.exit(1); }
   const bgUrl = await ev(`(()=>{const b=document.querySelector('.title-bg');return b?getComputedStyle(b).backgroundImage.slice(0,60):'none'})()`);
   log(`   v1.1 背景轮播: ${bgUrl.startsWith('url(') ? 'OK ' + bgUrl : '无'}`);
   await shot('ui-smoke-1-title');
@@ -95,10 +103,10 @@ async function main() {
   let r = await clickBtn('开始新游戏');
   log(`   结果: ${r}`);
   await sleep(400);
-  // 防覆盖确认（有存档时按钮文案变为"再点一次确认新建（会覆盖当前存档）"）
-  if (await ev(`document.body.innerText.includes('确认新建')`)) {
-    log('   检测到覆盖确认，再点一次');
-    r = await ev(`(()=>{const b=[...document.querySelectorAll('button')].find(x=>x.textContent.includes('确认新建'));if(b){b.click();return 'clicked'}return 'notfound'})()`);
+  // v1.1.0：三槽全满时弹窗 ConfirmModal（覆盖并开新档）
+  if (await ev(`document.body.innerText.includes('覆盖并开新档')`)) {
+    log('   检测到覆盖确认弹窗，点击「覆盖并开新档」');
+    r = await clickBtn('覆盖并开新档');
     log(`   结果: ${r}`);
     await sleep(400);
   }
@@ -135,9 +143,17 @@ async function main() {
     await sleep(1000);
   }
 
-  // 3) 进入赛程页（默认视图 schedule）
+  // 3) 进入赛程页（默认视图 schedule）+ 检查顶栏规则弹窗
   const inGame = await waitFor(`document.body.innerText.includes('比赛日')`, 15000);
   log(`3. 进入游戏(赛程页): ${inGame ? 'OK' : '超时'}`);
+  check(inGame, '未进入赛程页');
+  const rulesOpen = await clickBtn('规则');
+  await sleep(300);
+  const hasRulesModal = await ev(`!!document.querySelector('.rules-modal')`);
+  log(`   顶栏规则弹窗: 点击=${rulesOpen} 打开=${hasRulesModal}`);
+  check(hasRulesModal, '顶栏规则弹窗未打开');
+  await closeModal();
+  await sleep(200);
   let d = await dayNow();
   log(`   初始比赛日: ${d ? d[0] + '/' + d[1] : 'null'}`);
   await shot('ui-smoke-2-start');
@@ -153,6 +169,7 @@ async function main() {
     const after = await dayNow();
     const rows = await ev(`document.querySelectorAll('.score-row').length`);
     log(`   第${i}次: 按钮=${r} 比赛日 ${before ? before[0] : '?'} → ${after ? after[0] : '?'} 推进=${advanced} 当日比分行=${rows}`);
+    check(advanced, `第${i}次模拟未推进比赛日`);
     if (!advanced) { log('   ❌ 未推进！界面文本: ' + (await bodyText()).slice(0, 400)); await shot('ui-smoke-3-stuck'); break; }
     await shot(`ui-smoke-3-click${i}`);
   }
@@ -165,6 +182,7 @@ async function main() {
   const a5ok = await waitFor(`(()=>{const s=document.querySelector('.status-strip');const m=s&&s.textContent.match(/比赛日\\s*(\\d+)\\s*\\/\\s*(\\d+)/);return m?Number(m[1])>${b5 ? b5[0] : -1}:false})()`, 8000, 250);
   const a5 = await dayNow();
   log(`   按钮=${r} 比赛日 ${b5 ? b5[0] : '?'} → ${a5 ? a5[0] : '?'} 推进=${a5ok}`);
+  check(a5ok, '快进 7 天未推进');
   await shot('ui-smoke-4-fast7');
 
   // 6) 战报可见性：点一个已赛行应弹窗
@@ -180,14 +198,15 @@ async function main() {
   await shot('ui-smoke-5-modal');
   await closeModal();
 
-  // 7) 阵容页：轮换面板表头与行对齐（v1.0 错位修复验证）+ v1.3 气质面板风格/羁绊
-  log('7. 切到阵容页并截图（轮换面板 + 球队气质/羁绊）...');
+  // 7) 阵容页：位置卡片 + 工具条 + 球队气质/羁绊
+  log('7. 切到阵容页并截图（位置卡片 + 球队气质/羁绊）...');
   r = await ev(`(()=>{const b=[...document.querySelectorAll('button, .nav-btn')].find(x=>x.textContent.includes('阵容'));if(!b)return 'notfound';b.click();return 'clicked'})()`);
   await sleep(800);
-  const hasRot = await ev(`document.body.innerText.includes('轮换与战术')`);
+  const hasRoster = await ev(`!!document.querySelector('.roster-card') && !!document.querySelector('.rot-bar')`);
   const metaChip = await ev(`document.querySelectorAll('.meta-chip').length`);
   const bondChip = await ev(`document.querySelectorAll('.meta-chip.bonds').length`);
-  log(`   阵容tab=${r} 轮换面板=${hasRot ? 'OK' : '无'} 气质徽章=${metaChip} 羁绊徽章=${bondChip}`);
+  log(`   阵容tab=${r} 阵容卡片与工具条=${hasRoster ? 'OK' : '无'} 气质徽章=${metaChip} 羁绊徽章=${bondChip}`);
+  check(hasRoster, '阵容页缺少位置卡片或工具条');
   await shot('ui-smoke-6-roster');
 
   // 7.5) v2.5.0 自由市场：五个位置筛选按钮
@@ -241,14 +260,15 @@ async function main() {
   const myPickRows = await ev(`document.querySelectorAll('.trade-col:first-child .pick-list.picks .pick-row').length`);
   const pickLabels = await ev(`[...document.querySelectorAll('.trade-col:first-child .pick-list.picks .pick-row .pl-name')].map(e=>e.textContent).join(' | ')`);
   log(`   我的选秀权 ${myPickRows} 枚（应 6）：${pickLabels}`);
-  // v1.4：点击球员名字 → 打开完整详情（18 项技能 4 组）
+  // v1.1.0：点击球员名字 → 打开完整详情（头照 + 18 项技能 4 组，无公式行）
   const clickName = await ev(`(()=>{const n=document.querySelector('.pick-list .pick-row .pl-name');if(n){n.click();return 'clicked'}return 'none'})()`);
   await sleep(400);
   const pm = await ev(`!!document.querySelector('.player-modal')`);
+  const pmFace = await ev(`!!document.querySelector('.player-modal .player-face, .player-modal .face-ph')`);
   const skillGroups = await ev(`document.querySelectorAll('.player-modal .skill-group-title').length`);
   const skillRows = await ev(`document.querySelectorAll('.player-modal .attr-row').length`);
-  const ovrLine = await ev(`document.querySelector('.player-modal .skill-ovr-line')?.textContent ?? ''`);
-  log(`   点名字=${clickName} 球员弹窗=${pm ? 'OK' : '无'} 技能组=${skillGroups}（应 4）属性行=${skillRows} 总评行="${ovrLine.trim()}"`);
+  log(`   点名字=${clickName} 球员弹窗=${pm ? 'OK' : '无'} 头像=${pmFace} 技能组=${skillGroups}（应 4）属性行=${skillRows}`);
+  check(pm && pmFace && skillGroups === 4, '球员详情弹窗头像或 4 组技能异常');
   await shot('ui-smoke-7-trade-detail');
   await closeModal();
   // v2.0 自动预检：点双方各一名球员 → 实时出现 verdict（无需"报价"按钮）
@@ -348,15 +368,17 @@ async function main() {
   const regRows = await ev(`document.querySelectorAll('.leaders-tbl tbody tr').length`);
   // v2.6.3：数据榜不再截断到 20 人 —— 同时检查"人数行"与"行数远大于 20"
   const regCount = await ev(`document.querySelector('.leaders-count')?.textContent?.replace(/\\s+/g,' ').trim() ?? ''`);
+  const hasPager = await ev(`!!document.querySelector('.pager-bar')`);
   const regAll = regRows > 20;
+  check(regAll, `数据榜行数应 > 20（实际 ${regRows}）`);
   const poSwitch = await ev(`(()=>{const b=[...document.querySelectorAll('.tabs button')].find(x=>x.textContent.includes('季后赛数据'));if(!b)return 'notfound';b.click();return 'clicked'})()`);
   await sleep(500);
   const poHead = await ev(`document.querySelector('.leaders-tbl thead')?.textContent?.replace(/\\s+/g,' ') ?? ''`);
   const poRows = await ev(`document.querySelectorAll('.leaders-tbl tbody tr').length`);
-  const poNote = await ev(`document.body.innerText.includes('季后赛独立统计')`);
-  log(`   联盟tab=${r} 数据榜tab=${leagueTab} 常规赛表头="${regHead.trim()}"（${regRows} 行）`);
-  log(`   v2.6.3 显示全部上榜球员=${regAll}（应 true，行数应 > 20）· 人数行="${regCount}"`);
-  log(`   季后赛切换=${poSwitch} 季后赛表头="${poHead.trim()}"（${poRows} 行）独立统计说明=${poNote}`);
+  log(`   联盟tab=${r} 数据榜tab=${leagueTab} 常规赛表头="${regHead.trim()}"（${regRows} 行）分页条=${hasPager}`);
+  log(`   显示分页人数=${regAll}（应 true，行数应 > 20）· 人数行="${regCount}"`);
+  log(`   季后赛切换=${poSwitch} 季后赛表头="${poHead.trim()}"（${poRows} 行）`);
+  check(!!poHead, '季后赛数据榜未渲染表头');
   await shot('ui-smoke-8_5-leaders-po');
   await ev(`(()=>{const b=[...document.querySelectorAll('.tabs button')].find(x=>x.textContent.includes('常规赛数据'));if(b)b.click();return 'ok'})()`);
   await ev(`(()=>{const b=[...document.querySelectorAll('.tb-nav button')].find(x=>x.textContent.includes('赛程'));if(b)b.click();return 'ok'})()`);
@@ -388,11 +410,11 @@ async function main() {
   const champHero = await ev(`!!document.querySelector('.champ-hero')`);
   const champCups = await ev(`document.querySelectorAll('.champ-hero-cup').length`);
   const rosterPlayers = await ev(`document.querySelectorAll('.champ-roster .champ-player').length`);
-  const awardCards = await ev(`document.querySelectorAll('.champ-awards .award-card').length`);
   const fmvpCards = await ev(`document.querySelectorAll('.champ-fmvp .award-card').length`);
   const sad = await ev(`document.body.innerText.includes('很遗憾')`);
   const champName = await ev(`(()=>{const n=document.querySelector('.champ-hero-name');return n?n.textContent.trim():''})()`);
-  log(`   冠军横幅=${champHero} 奖杯=${champCups} 冠军阵容人数=${rosterPlayers} 奖卡=${awardCards} FMVP卡=${fmvpCards}（v2.0 应 1） 很遗憾=${sad} 冠军：${champName}`);
+  log(`   冠军横幅=${champHero} 奖杯=${champCups} 冠军阵容人数=${rosterPlayers} FMVP卡=${fmvpCards}（应 1） 很遗憾=${sad} 冠军：${champName}`);
+  check(champOk && champHero && fmvpCards === 1, '总冠军界面或 FMVP 卡异常');
   await shot('ui-smoke-9-champion');
   // 打开完整颁奖典礼弹窗（v2.0 四张常规大奖卡一字排开 + 一防二防/数据/队图放大）
   const rAwards = await clickBtn('查看完整颁奖典礼');
@@ -408,12 +430,19 @@ async function main() {
   await shot('ui-smoke-10-awards');
   await closeModal();
 
-  // 11) v2.1 休赛期：选秀大会可操作（80 人池 / 自动完成 / 进入自由市场）
-  log('11. 开启休赛期 → 选秀大会面板...');
+  // 11) 休赛期：到期处理（若有）+ 选秀大会（80 人池 / 自动完成 / 进入自由市场）
+  log('11. 开启休赛期 → 到期续约/选秀大会面板...');
   const rGo = await clickBtn('开启休赛期');
   log(`   开启休赛期=${rGo}`);
+  await sleep(1000);
+  if (await ev(`!!document.querySelector('.expiring-panel')`)) {
+    const rExp = await clickBtn('按推荐自动处理');
+    log(`   处理我队到期球员=${rExp}`);
+    await sleep(400);
+  }
   const draftOk = await waitFor(`!!document.querySelector('.draft-panel')`, 45000, 500);
   log(`   选秀面板: ${draftOk ? 'OK' : '超时'}`);
+  check(draftOk, '选秀面板未出现');
   const status = await ev(`document.querySelector('.draft-status')?.textContent ?? ''`);
   const pickCards = await ev(`document.querySelectorAll('.draft-pick-card').length`);
   log(`   当前顺位="${status.trim()}" 可选新秀卡=${pickCards}（轮到玩家签时=80 池，否则 0）`);
@@ -467,12 +496,14 @@ async function main() {
 
   log('=== UI 冒烟结束 ===');
   if (pageErrors.length) {
+    smokeFails += pageErrors.length;
     log(`=== 页面错误/警告 ${pageErrors.length} 条（前 12 条）===`);
     for (const e of pageErrors.slice(0, 12)) log('   ' + e);
   } else {
     log('=== 页面无 console 错误 ===');
   }
-  process.exit(0);
+  log(`=== UI 冒烟汇总：失败 ${smokeFails} 项 ===`);
+  process.exit(smokeFails > 0 ? 1 : 0);
 }
 
 main().catch((e) => { console.error('FATAL', e); process.exit(1); });

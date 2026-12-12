@@ -3,7 +3,7 @@
 import type { AiTradeOffer, Attrs, BodyAttrs, BoxLine, DraftPick, FinalsLine, GameResult, LeagueState, Player, Pos, Skills18, Team, TeamStyleId } from './types';
 import { SAVE_VERSION } from './types';
 import { simulateGame, teamEffMods } from './sim';
-import { rollPostGameEvent } from './events';
+import { pushNews, rollPostGameEvent } from './events';
 import { salaryFor, resalaryIfLegacy, genFreeAgent, realFaPlayer, genBody, assignTags, deriveSkills, fromRealSkills, potentialToStar, POS_SEC, freshCareer, freshPickPool, rollPickPool, genDraftClass, ensureMeasure, freshStatLine, valueOvr } from './gen';
 import { REAL_FA, REAL_ROSTER, ZH_NAME_MAP, type RealPlayerInfo } from './realRoster';
 import { enNameToZh } from './data';
@@ -55,7 +55,7 @@ export function simDay(l: LeagueState): DayReport | null {
     if (l.userTeamId === ref.awayId || l.userTeamId === ref.homeId) {
       for (const inj of injuries) {
         if (inj.tid === l.userTeamId) {
-          l.news.push(`🏥 ${inj.name} ${inj.type}，预计伤停 ${inj.games} 场${inj.games >= 15 ? '（大伤！）' : ''}`);
+          pushNews(l, `🏥 ${inj.name} ${inj.type}，预计伤停 ${inj.games} 场${inj.games >= 15 ? '（大伤！）' : ''}`);
         }
       }
       // v1.2 赛后随机事件（球队气质 ±点数；独立 rng 流）
@@ -78,6 +78,16 @@ export function simDay(l: LeagueState): DayReport | null {
   }
   l.results.push(...games);
   l.day = day;
+  // 每周温和调整 AI 球队的化学反应与纪律（随胜率自然演进，避免永远停在 50）
+  if (day % 7 === 0) {
+    for (const t of l.teams) {
+      if (t.id === l.userTeamId) continue;
+      const wr = t.win / Math.max(1, t.win + t.loss);
+      const target = 45 + wr * 25;
+      t.chemistry = clamp(Math.round((t.chemistry + (target - t.chemistry) * 0.15) * 10) / 10, 35, 80);
+      t.discipline = clamp(Math.round((t.discipline + (target - t.discipline) * 0.15) * 10) / 10, 35, 80);
+    }
+  }
   // v2.0 交易截止日前 AI 也会交易（每 13 天尝试一笔；消息进球队动态）
   if (day % 13 === 0 && day < TRADE_DEADLINE_DAY && l.playoffRounds.length === 0 && l.day < l.totalDays) {
     tryAISeasonTrade(l, rng);
@@ -303,7 +313,7 @@ export function simPlayoffGame(l: LeagueState, roundIdx: number, seriesIdx: numb
   if (series.awayId === l.userTeamId || series.homeId === l.userTeamId) {
     for (const inj of injuries) {
       if (inj.tid === l.userTeamId) {
-        l.news.push(`🏥 ${inj.name} ${inj.type}，预计伤停 ${inj.games} 场${inj.games >= 15 ? '（大伤！）' : ''}`);
+        pushNews(l, `🏥 ${inj.name} ${inj.type}，预计伤停 ${inj.games} 场${inj.games >= 15 ? '（大伤！）' : ''}`);
       }
     }
   }
@@ -364,14 +374,16 @@ export function teamPhase(t: Team, l?: LeagueState): TeamPhase {
   const avg = top5.length ? top5.reduce((s, p) => s + valueOvr(p), 0) / top5.length : 0;
   const gp = t.win + t.loss;
 
-  // v1.0.1（用户指定）①：**打满 40 场后，落后本分区第 8 名 ≥10 个胜场 → 直接重建**（基本无缘季后赛）。
-  //   需要联盟上下文；没传 l 的调用点会自动跳过这条（只用于纯展示的旧调用）。
+  // 打满 40 场后，落后本分区第 8 名 ≥8 个胜场差 → 直接重建
   if (l && gp >= 40) {
     const sameConf = l.teams
       .filter((x) => x.conf === t.conf)
       .sort((a, b) => (b.win - b.loss) - (a.win - a.loss) || b.win - a.win);
     const eighth = sameConf[7]; // 分区第 8 名 = 季后赛门槛线
-    if (eighth && eighth.id !== t.id && eighth.win - t.win >= 10) return 'rebuild';
+    if (eighth && eighth.id !== t.id) {
+      const gb = ((eighth.win - eighth.loss) - (t.win - t.loss)) / 2;
+      if (gb >= 8) return 'rebuild';
+    }
   }
 
   // v1.0.1（用户指定）②：**打满 20 场后，定位改由战绩修正**——胜率不足 20% 直接判为重建。
@@ -398,7 +410,7 @@ export function phaseLabel(p: TeamPhase): string {
 // 当下战力（ovr + 合同性价比 + 球星稀缺）不受阶段影响——
 // 因此「更强且更年轻」的球员在任何阶段都不会被算得比「更弱更老」的低。
 export function phaseFutureWeight(phase: TeamPhase): number {
-  return phase === 'contender' ? 0.6 : phase === 'retool' ? 0.9 : 1.35;
+  return phase === 'contender' ? 0.80 : phase === 'retool' ? 1.0 : 1.18;
 }
 // 某球队阶段眼中的球员价值（绝对估值，与 tradeValue 同尺度可直接比较）
 export function phaseValue(p: Player, phase: TeamPhase): number {
@@ -411,25 +423,19 @@ export function phasePlayerWeight(p: Player, phase: TeamPhase): number {
   return base > 0 ? Math.round((phaseValue(p, phase) / base) * 100) / 100 : 1;
 }
 export function phasePickWeight(phase: TeamPhase): number {
-  return phase === 'contender' ? 0.7 : phase === 'retool' ? 0.9 : 1.35;
-}
-
-// ---------- 球员评分（MVP 用） ----------
-export function playerScore(p: Player): number {
-  const g = Math.max(1, p.gp);
-  const s = p.stats;
-  return (s.pts + s.ast * 1.5 + (s.or + s.dr) * 1.1 + s.stl * 2 + s.blk * 2 - s.tov * 1.5) / g + p.ovr * 0.4;
+  return phase === 'contender' ? 0.82 : phase === 'retool' ? 1.0 : 1.20;
 }
 
 // ---------- 存档迁移（v1/v2/v3 → v4：中文名/轮换/战术/选秀权/身体/伤病/头像字段补齐） ----------
 // 由 useGame 读档后调用；对新档是幂等 no-op。
 export function migrateSave(l: LeagueState): void {
   if (!l.mode) {
-    // v1 档无模式标记：真实名单必有 2K 球员（启发式识别；v1 档名字必为英文）
+    // v1 档无模式标记：真实名单必有大量 2K 球员（需 ≥10 人匹配，防止虚构档偶发重名误判）
     const realNames = new Set<string>();
     for (const t of REAL_ROSTER) for (const p of t.players) realNames.add(p.n);
-    const hasReal = l.teams.some((t) => t.players.some((p) => realNames.has(p.name)));
-    l.mode = hasReal ? 'real' : 'fictional';
+    let hits = 0;
+    for (const t of l.teams) for (const p of t.players) if (realNames.has(p.name)) hits++;
+    l.mode = hits >= 10 ? 'real' : 'fictional';
   }
   // v0.3.1：真实名单英文名 → 中文译名（幂等：已是中文则 ZH_NAME_MAP 查不到）
   if (l.mode === 'real') {
@@ -495,8 +501,11 @@ export function migrateSave(l: LeagueState): void {
       if (p.points == null) p.points = 0;
       if (!p.career) p.career = freshCareer();
       if (!p.nation) p.nation = '美国';
+      if (p.tradeLockUntilDay == null) p.tradeLockUntilDay = 0;
+      if (!Array.isArray(p.awardsHistory)) p.awardsHistory = [];
     }
     if (t.initiator == null) t.initiator = 'PG';
+    if (t.deadCap == null) t.deadCap = 0;
     // v1.2：球队气质（旧档补中性默认 50/50/50/100 万）
     if (t.chemistry == null) t.chemistry = 50;
     if (t.discipline == null) t.discipline = 50;
@@ -543,7 +552,8 @@ export function migrateSave(l: LeagueState): void {
       if (p.points == null) p.points = 0;
       if (!p.career) p.career = freshCareer();
       if (!p.nation) p.nation = '美国';
-      if (!p.skills) p.skills = skillsOf(p.name, p.attrs, p.body);
+      if (p.tradeLockUntilDay == null) p.tradeLockUntilDay = 0;
+      if (!Array.isArray(p.awardsHistory)) p.awardsHistory = [];
     }
   }
   // v0.3.1：薪资刻度换算（v2 真实名单档的"标准合同"从旧刻度换到新刻度；签约产生的非常规金额不动）
@@ -623,6 +633,11 @@ export function migrateSave(l: LeagueState): void {
   // v2.5.0：锁定球员 + 休赛期交易窗口 + 季后赛统计字段
   l.lockedPids = l.lockedPids ?? [];
   l.offseasonTradeDays = l.offseasonTradeDays ?? 0;
+  l.userExpiring = l.userExpiring ?? [];
+  for (const p of l.userExpiring) {
+    if (p.potential > 10) p.potential = potentialToStar(p.potential);
+    if (!Array.isArray(p.awardsHistory)) p.awardsHistory = [];
+  }
   for (const p of [...l.teams.flatMap((t) => t.players), ...l.freeAgents, ...(l.nextDraftClass ?? [])]) {
     if (p.poStats == null) p.poStats = freshStatLine();
     if (p.poGp == null) p.poGp = 0;
@@ -824,8 +839,9 @@ export const TRADE_DEADLINE_DAY = 110;
 export const GP_CAP = 82;
 export const GP_TRADE_TOLERANCE = 6;
 
-export function payrollOf(players: Player[]): number {
-  return players.reduce((s, p) => s + (p.salary || 0), 0);
+export function payrollOf(target: Team | Player[]): number {
+  if (Array.isArray(target)) return target.reduce((s, p) => s + (p.salary || 0), 0);
+  return target.players.reduce((s, p) => s + (p.salary || 0), 0) + (target.deadCap || 0);
 }
 
 export interface TradeVerdict {
@@ -841,13 +857,26 @@ function rosterError(list: Player[]): string | null {
   return null;
 }
 
-// 名单/薪金/奢侈税规则的公共检查（交易双方都要过）
+// 名单/薪金/奢侈税/硬顶/交易冷静期公共检查（交易双方都要过）
 function tradeRuleError(l: LeagueState, teams: { t: Team; after: Player[]; sending: Player[] }[]): string | null {
   for (const { t, after, sending } of teams) {
     const err = rosterError(after);
     if (err) return `${t.name}：${err}`;
-    const p0 = payrollOf(t.players);
-    const p1 = payrollOf(after);
+    if (!l.offseason) {
+      for (const p of sending) {
+        if ((p.tradeLockUntilDay ?? 0) > l.day) {
+          return `${t.name}：${p.name} 刚完成签约或交易（冷静期至第 ${p.tradeLockUntilDay} 天），暂不可交易`;
+        }
+      }
+    }
+    const dead = t.deadCap || 0;
+    const p0 = payrollOf(t);
+    const p1 = payrollOf(after) + dead;
+    // 已超硬顶的球队允许通过"严格减薪 ≥100 万"脱困（最多送出 2 人换回更便宜筹码）
+    if (p0 > HARD_CAP) {
+      if (p1 <= p0 - 100 && sending.length <= 2) continue;
+      return `${t.name}已超 2 亿硬顶：只能做严格减薪交易（至少降薪 100 万，且至多送出 2 人）`;
+    }
     if (p1 > HARD_CAP) return `${t.name}：交易后工资单 ${moneyW(p1)} 超过 2 亿美元硬顶`;
     if (p0 > TAX_LINE) {
       if (p1 > p0 + 0.001) return `${t.name}已超奢侈税线：交易后薪金不能增加（需减薪或薪资严格匹配）`;
@@ -944,16 +973,16 @@ export function evaluateTrade(
   }
   // v2.5.0：Stepien 规则已按用户要求移除（不再限制"连续两年没有首轮签"的交易）
   // 选秀权冻结：超奢侈税线（第一土豪线）的球队不能送出自己的选秀权（真实 NBA 土豪线罚则简化版）
-  if (givePickIdx.length > 0 && payrollOf(me.players) > TAX_LINE) {
-    return { accept: false, reason: `你的球队工资单 ${moneyW(payrollOf(me.players))} 已超奢侈税线：未来选秀权被冻结，不能作为交易筹码` };
+  if (givePickIdx.length > 0 && payrollOf(me) > TAX_LINE) {
+    return { accept: false, reason: `你的球队工资单 ${moneyW(payrollOf(me))} 已超奢侈税线：未来选秀权被冻结，不能作为交易筹码` };
   }
-  if (wantPickIdx.length > 0 && payrollOf(ai.players) > TAX_LINE) {
+  if (wantPickIdx.length > 0 && payrollOf(ai) > TAX_LINE) {
     return { accept: false, reason: `${ai.name} 的工资单已超奢侈税线：它的未来选秀权被冻结，不在交易市场上` };
   }
   // v2.6.1 核心门槛（先于明星/估值判定：核心问题是最硬的拒因）
   const coreBlock = coreBlockReason(ai, want, give);
   if (coreBlock) return { accept: false, reason: coreBlock };
-  // v2.0 对方球队的现实考虑（实际薪资 + 上赛季排名）→ 明星交易可能被直接拒绝
+  // v2.0 对方球队的现实考虑（实际薪资 + 球队定位/战绩）→ 明星交易可能被直接拒绝
   for (const star of want) {
     const svo = valueOvr(star); // v2.6.2：明星判定同样用位置无关口径
     if (svo < 88) continue;
@@ -962,12 +991,14 @@ export function evaluateTrade(
       return { accept: false, reason: `${ai.name} 拒绝交易：${star.name} 是廉价合同（年薪 ${moneyW(star.salary)} 低于身价 ${moneyW(fairStar)}），合同红利不卖` };
     }
     if (svo >= 90) {
-      const wrAi = ai.win / Math.max(1, ai.win + ai.loss);
-      if (wrAi >= 0.55) {
-        return { accept: false, reason: `${ai.name} 拒绝交易：${star.name} 是队内当家球星，且其胜率 ${(wrAi * 100).toFixed(1)}%（上季排名前 ~8）争冠球队不放人` };
+      const gpAi = ai.win + ai.loss;
+      const wrAi = ai.win / Math.max(1, gpAi);
+      const phAi = teamPhase(ai, l);
+      if (gpAi >= 10 ? wrAi >= 0.55 : phAi === 'contender') {
+        return { accept: false, reason: `${ai.name} 拒绝交易：${star.name} 是队内当家球星，争冠球队不放核心` };
       }
-      if (wrAi < 0.42 && payrollOf(ai.players) < SALARY_CAP) {
-        return { accept: false, reason: `${ai.name} 拒绝交易：${star.name} 是队内唯一招牌，重建也需要球星卖票（且球队帽下有空间）` };
+      if ((gpAi >= 10 ? wrAi < 0.42 : phAi === 'rebuild') && payrollOf(ai) < SALARY_CAP) {
+        return { accept: false, reason: `${ai.name} 拒绝交易：${star.name} 是队内唯一招牌，重建也需要球星卖票` };
       }
     }
   }
@@ -1016,23 +1047,41 @@ export function evaluateTrade(
   const aiGiveVal = want.reduce((s, p) => s + askedOf(p), 0) + wPick(wvPicks);
   const aiGetVal = give.reduce((s, p) => s + wPlayer(p), 0) + wPick(gvPicks);
   const aiGain = aiGetVal - aiGiveVal;
-  // 接受阈值：基准不吃亏超过 6% 就换（以 AI 送出物的偏好价值为基准）
-  const avgAge = (list: Player[]) => (list.length ? list.reduce((s, p) => s + p.age, 0) / list.length : 99);
+  // 接受阈值：基准不吃亏超过 6% 就换（修复纯选秀权报价平均年龄误算为 99 的漏洞）
+  const avgAge = (list: Player[]) => (list.length ? list.reduce((s, p) => s + p.age, 0) / list.length : null);
   const giveAge = avgAge(give);
   const wantAge = avgAge(want);
   let tol = 0.06 * aiGiveVal;
   let mood = '';
   if (phase === 'rebuild') {
-    // 重建队：乐于收年轻资产与选秀权，老将要求明显赚头
-    if (giveAge <= 25) { tol += 0.1 * aiGiveVal; mood = '（重建中：乐于收年轻资产与选秀权，愿吃小亏）'; }
-    else if (wantAge >= 30) { tol += 0.08 * aiGiveVal; mood = '（重建中：老将可以打折出手）'; }
-    else if (giveAge >= 30) { tol -= 0.1 * aiGiveVal; mood = '（重建中：收老将要求明显赚头）'; }
-    else mood = '（重建中：非常重视未来资产）';
+    if (give.length === 0 && gvPicks > 0) {
+      tol += 0.08 * aiGiveVal;
+      mood = '（重建中：乐于收纯选秀权报价）';
+    } else if (giveAge != null && giveAge <= 25) {
+      tol += 0.08 * aiGiveVal;
+      mood = '（重建中：乐于收年轻资产与选秀权，愿吃小亏）';
+    } else if (wantAge != null && wantAge >= 30) {
+      tol += 0.08 * aiGiveVal;
+      mood = '（重建中：老将可以打折出手）';
+    } else if (want.length === 0 && wvPicks > 0) {
+      tol -= 0.08 * aiGiveVal;
+      mood = '（重建中：珍惜自有选秀权）';
+    } else if (giveAge != null && giveAge >= 30) {
+      tol -= 0.1 * aiGiveVal;
+      mood = '（重建中：收老将要求明显赚头）';
+    } else {
+      mood = '（重建中：非常重视未来资产）';
+    }
   } else if (phase === 'contender') {
-    // 争冠队：愿为即战力买单、可透支年轻资产（幅度已收敛，避免与上面的估值偏好重复放大）
-    if (giveAge >= 29) { tol += 0.04 * aiGiveVal; mood = '（争冠中：愿为即战力买单）'; }
-    else if (wantAge <= 25) { tol += 0.04 * aiGiveVal; mood = '（争冠中：可透支年轻资产换现在）'; }
-    else mood = '（争冠中：看重即时战力）';
+    if (giveAge != null && giveAge >= 29) {
+      tol += 0.04 * aiGiveVal;
+      mood = '（争冠中：愿为即战力买单）';
+    } else if (wantAge != null && wantAge <= 25) {
+      tol += 0.04 * aiGiveVal;
+      mood = '（争冠中：可透支年轻资产换现在）';
+    } else {
+      mood = '（争冠中：看重即时战力）';
+    }
   } else {
     mood = '（补强中：较为看重即时战力）';
   }
@@ -1081,6 +1130,11 @@ export function applyTrade(
   }
   me.players.push(...want);
   ai.players.push(...give);
+  if (!l.offseason) {
+    const lockUntil = l.day + 25;
+    for (const p of want) p.tradeLockUntilDay = lockUntil;
+    for (const p of give) p.tradeLockUntilDay = lockUntil;
+  }
   // 选秀权转移：送出的签归对方、要来的签归自己（f 不变，顺位质量按原队战绩）
   for (const i of givePickIdx) if (l.draftPool[i]) l.draftPool[i].o = ai.id;
   for (const i of wantPickIdx) if (l.draftPool[i]) l.draftPool[i].o = me.id;
@@ -1091,6 +1145,19 @@ export function applyTrade(
   }
   sortRoster(me);
   sortRoster(ai);
+}
+
+// AI↔AI 交易双向保护校验（防卖家把核心球星贱卖）
+export function aiSellerAccepts(
+  l: LeagueState, seller: Team, star: Player, chipPlayers: Player[], pickIdxs: number[], minRatio = 0.88
+): boolean {
+  if (coreBlockReason(seller, [star], chipPlayers)) return false;
+  const sPhase = teamPhase(seller, l);
+  const sTop2 = top2Ids(seller);
+  const askVal = phaseValue(star, sPhase) * (sTop2.has(star.id) ? TOP2_PREMIUM : 1);
+  const getVal = chipPlayers.reduce((s, p) => s + phaseValue(p, sPhase), 0)
+    + pickIdxs.reduce((s, i) => s + pickValue(l, l.draftPool[i]) * phasePickWeight(sPhase), 0);
+  return getVal >= askVal * minRatio;
 }
 
 // ---------- v2.0 季中 AI 交易（交易截止日前；simDay 每 13 天尝试一笔） ----------
@@ -1137,12 +1204,13 @@ function tryAISeasonTrade(l: LeagueState, rng: Rng): void {
     }
   }
   if ((!chipPids.length && !pickIdxs.length) || curVal < target * 0.8) return;
+  const chipPlayers = chipPids.map((pid) => buyer.players.find((q) => q.id === pid)!).filter(Boolean);
+  if (!aiSellerAccepts(l, seller, star, chipPlayers, pickIdxs, 0.88)) return;
   const verdict = evaluateTrade(l, seller.id, buyer.id, [star.id], chipPids, [], pickIdxs);
   if (!verdict.accept) return;
   const names = chipPids.map((pid) => buyer.players.find((q) => q.id === pid)?.name ?? '?');
   const pickNames = pickIdxs.map((i) => pickLabel(l, l.draftPool[i]));
-  l.news.push(`🔄 季中交易：${buyer.name} 送出 ${[...names, ...pickNames].join('、')}，从 ${seller.name} 换来 ${star.name}`);
-  if (l.news.length > 90) l.news.splice(0, l.news.length - 90);
+  pushNews(l, `🔄 季中交易：${buyer.name} 送出 ${[...names, ...pickNames].join('、')}，从 ${seller.name} 换来 ${star.name}`);
   applyTrade(l, seller.id, buyer.id, [star.id], chipPids, [], pickIdxs);
 }
 
@@ -1225,7 +1293,7 @@ export function tryAITradeOfferToUser(l: LeagueState, rng: Rng): boolean {
           year: l.year,
           note: `${ai.name}（${ai.win}-${ai.loss}）想要 ${target.name}（${target.pos} · OVR ${target.ovr}）：愿意送出 ${[...chipNames, ...pickNames].join('、')}`,
         });
-        l.news.push(`📨 ${ai.name} 发来交易报价：用 ${[...chipNames, ...pickNames].join('、')} 换你的 ${target.name}。`);
+        pushNews(l, `📨 ${ai.name} 发来交易报价：用 ${[...chipNames, ...pickNames].join('、')} 换你的 ${target.name}。`);
         return true;
       }
     }
@@ -1258,7 +1326,7 @@ export function tryAITradeOfferToUser(l: LeagueState, rng: Rng): boolean {
           year: l.year,
           note: `${ai.name}（${ai.win}-${ai.loss}）想要 ${pickLabel(l, pk)}：愿意送出 ${chip.name}（${chip.pos} · OVR ${chip.ovr} · ${chip.age}岁）`,
         });
-        l.news.push(`📨 ${ai.name} 发来交易报价：用 ${chip.name} 换你的 ${pickLabel(l, pk)}。`);
+        pushNews(l, `📨 ${ai.name} 发来交易报价：用 ${chip.name} 换你的 ${pickLabel(l, pk)}。`);
         return true;
       }
     }
@@ -1291,7 +1359,7 @@ export function acceptTradeOffer(l: LeagueState, offerId: number): { ok: boolean
     ...of.wantPickIdx.map((i) => pickLabel(l, l.draftPool[i]))];
   applyTrade(l, me.id, ai.id, of.givePids, of.wantPids, of.givePickIdx, of.wantPickIdx);
   l.tradeOffers = l.tradeOffers.filter((o) => o.id !== offerId);
-  l.news.push(`✅ 交易达成：你送出 ${outNames.join('、') || '—'}，从 ${ai.name} 得到 ${inNames.join('、') || '—'}。`);
+  pushNews(l, `✅ 交易达成：你送出 ${outNames.join('、') || '—'}，从 ${ai.name} 得到 ${inNames.join('、') || '—'}。`);
   return { ok: true, reason: `交易完成：得到 ${inNames.join('、')}` };
 }
 
@@ -1300,7 +1368,7 @@ export function rejectTradeOffer(l: LeagueState, offerId: number): void {
   if (!of) return;
   const ai = l.teams[of.fromTeamId];
   l.tradeOffers = l.tradeOffers.filter((o) => o.id !== offerId);
-  l.news.push(`❌ 你拒绝了 ${ai?.name ?? '?'} 的交易报价。`);
+  pushNews(l, `❌ 你拒绝了 ${ai?.name ?? '?'} 的交易报价。`);
 }
 
 // ---------- v2.3.0 交易搜索器 ----------

@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { useGame } from './ui/useGame';
 import { TitleScreen } from './ui/TitleScreen';
 import { ChangelogModal } from './ui/ChangelogModal';
+import { RulesModal } from './ui/RulesModal';
 import { ScheduleView } from './ui/ScheduleView';
 import { RosterView } from './ui/RosterView';
 import { TradeView } from './ui/TradeView';
@@ -13,6 +14,7 @@ import { OffseasonView } from './ui/OffseasonView';
 import { useBackdropRotation } from './ui/backdrops';
 import { beginOffseason } from './engine/offseason';
 import { playoffChampion, playoffDone } from './engine/league';
+import { TeamLogo } from './ui/TeamLogo';
 
 type ViewKey = 'schedule' | 'roster' | 'trade' | 'market' | 'league' | 'draft';
 
@@ -25,10 +27,9 @@ const NAV: { key: ViewKey; label: string }[] = [
   { key: 'draft', label: '🎓 新秀' },
 ];
 
-// v2.7.1：游戏内背景层（用户要求"玩游戏的时候也能看见"这些真实 NBA 照片）
-// 外层 wrap 控制整体透明度（不干扰内容可读性），内层两层做交叉淡入。
-// ⚠️ 轮播状态必须留在这个子组件内部：若提到 App 层，每 5 秒一次 setState 会重渲染整页
-//   （数据榜有 450 行表格），实测会把冒烟里的多步操作拖到超时。
+const SEEN_VER_KEY = 'nba-manager-seen-ver';
+const APP_VER = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.0';
+
 function GameBackdrop() {
   const { srcs, active } = useBackdropRotation();
   return (
@@ -42,15 +43,22 @@ function GameBackdrop() {
 export default function App() {
   const api = useGame();
   const [view, setView] = useState<ViewKey>('schedule');
-  // v1.1.1：更新公告每次启动都显示（本地不再记住版本）
-  const [showChangelog, setShowChangelog] = useState(true);
-  const closeChangelog = () => setShowChangelog(false);
+  const [showChangelog, setShowChangelog] = useState(() => {
+    try { return localStorage.getItem(SEEN_VER_KEY) !== APP_VER; } catch { return true; }
+  });
+  const [showRules, setShowRules] = useState(false);
+
+  const closeChangelog = () => {
+    try { localStorage.setItem(SEEN_VER_KEY, APP_VER); } catch { /* ignore */ }
+    setShowChangelog(false);
+  };
 
   if (!api.league) {
     return (
       <>
-        <TitleScreen api={api} />
+        <TitleScreen api={api} onOpenRules={() => setShowRules(true)} />
         {showChangelog && <ChangelogModal onClose={closeChangelog} />}
+        {showRules && <RulesModal onClose={() => setShowRules(false)} />}
       </>
     );
   }
@@ -61,37 +69,62 @@ export default function App() {
   const seasonOver = playoffDone(l) && !l.offseason;
 
   const handleSeasonEnd = () => {
-    // 总决结束：颁奖 + 进休赛期（奖项评算幂等；若玩家已先颁奖则跳过）
     beginOffseason(l);
     api.tick();
     setView('schedule');
   };
 
-  const saveClock = api.dirty
-    ? '⏳ 保存中…'
-    : api.saveTime
-      ? `已存档 ${new Date(api.saveTime).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
-      : '';
+  const saveClock = api.saveError
+    ? '⚠️ 保存失败'
+    : api.dirty
+      ? '⏳ 保存中…'
+      : api.saveTime
+        ? `已存档 ${new Date(api.saveTime).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
+        : '';
 
-  // 休赛期整页接管（导航隐藏，防止赛季中途乱入交易等）
+  const badgeOf = (key: ViewKey): number => {
+    if (key === 'schedule') return l.pendingEvents?.length ?? 0;
+    if (key === 'trade') return l.tradeOffers?.length ?? 0;
+    return 0;
+  };
+
+  const statusBanners = (
+    <>
+      {api.saveError && (
+        <div className="err-banner" onClick={() => void api.saveNow()}>
+          ⚠️ 存档写入失败：{api.saveError}（点击重试）
+        </div>
+      )}
+      {api.recoveredNotice && (
+        <div className="err-banner info" onClick={() => api.clearNotices()}>
+          ℹ️ {api.recoveredNotice}（点击关闭）
+        </div>
+      )}
+    </>
+  );
+
   if (l.offseason) {
     return (
       <div className="shell">
         <GameBackdrop />
         <header className="topbar">
           <div className="tb-left">
-            <span className="logo">🏀 NBA 经理</span>
-            <span className="version">v1.0.3</span>
+            <span className="logo">🏀 <span className="logo-text">NBA 经理</span></span>
+            <span className="tb-team"><TeamLogo abbr={me.abbr} size="xs" /><b>{me.abbr}</b><span className="dim">{me.win}-{me.loss}</span></span>
           </div>
           <div className="tb-right">
-            <span className="save-state">{saveClock}</span>
+            <span className={`save-state ${api.saveError ? 'err' : ''}`}>{saveClock}</span>
+            <button className="btn sm" onClick={() => void api.saveNow()} title="立即保存当前进度">💾 保存</button>
+            <button className="btn sm" onClick={() => setShowRules(true)}>📖 规则</button>
             <span className="season-chip">赛季 {l.season} 结束 · 休赛期</span>
-            <button className="btn danger" onClick={() => api.resetToTitle()}>主菜单</button>
+            <button className="btn danger" onClick={() => void api.resetToTitle()}>主菜单</button>
           </div>
         </header>
         <main className="main">
+          {statusBanners}
           <OffseasonView api={api} onFinished={() => setView('schedule')} />
         </main>
+        {showRules && <RulesModal onClose={() => setShowRules(false)} />}
       </div>
     );
   }
@@ -101,25 +134,32 @@ export default function App() {
       <GameBackdrop />
       <header className="topbar">
         <div className="tb-left">
-          <span className="logo">🏀 NBA 经理</span>
-          <span className="version">v1.0.2</span>
+          <span className="logo">🏀 <span className="logo-text">NBA 经理</span></span>
+          <span className="tb-team"><TeamLogo abbr={me.abbr} size="xs" /><b>{me.abbr}</b><span className="dim">{me.win}-{me.loss}</span></span>
         </div>
         <nav className="tb-nav">
-          {NAV.map((n) => (
-            <button key={n.key} className={`nav-btn ${view === n.key ? 'on' : ''}`} onClick={() => setView(n.key)}>
-              {n.label}
-            </button>
-          ))}
+          {NAV.map((n) => {
+            const cnt = badgeOf(n.key);
+            return (
+              <button key={n.key} className={`nav-btn ${view === n.key ? 'on' : ''}`} onClick={() => setView(n.key)}>
+                {n.label}
+                {cnt > 0 && <span className="nav-badge">{cnt}</span>}
+              </button>
+            );
+          })}
         </nav>
         <div className="tb-right">
-          <span className="save-state">{saveClock}</span>
+          <span className={`save-state ${api.saveError ? 'err' : ''}`}>{saveClock}</span>
+          <button className="btn sm" onClick={() => void api.saveNow()} title="立即保存当前进度">💾 保存</button>
+          <button className="btn sm" onClick={() => setShowRules(true)}>📖 规则</button>
           <span className="season-chip">赛季 {l.season} · {l.year}</span>
-          <button className="btn danger" onClick={() => api.resetToTitle()}>主菜单</button>
+          <button className="btn danger" onClick={() => void api.resetToTitle()}>主菜单</button>
         </div>
       </header>
 
       <main className="main">
-        {view === 'schedule' && <ScheduleView api={api} onSeasonEnd={handleSeasonEnd} />}
+        {statusBanners}
+        {view === 'schedule' && <ScheduleView api={api} onSeasonEnd={handleSeasonEnd} onGoTrade={() => setView('trade')} />}
         {view === 'roster' && <RosterView api={api} />}
         {view === 'trade' && <TradeView api={api} />}
         {view === 'market' && <FreeMarketView api={api} />}
@@ -132,6 +172,7 @@ export default function App() {
           🏁 本赛季已结束{me.id === champ ? '，你们夺冠了！' : ''} · 去「赛程」页开启休赛期
         </div>
       )}
+      {showRules && <RulesModal onClose={() => setShowRules(false)} />}
     </div>
   );
 }

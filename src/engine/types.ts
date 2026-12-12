@@ -112,6 +112,9 @@ export interface Player {
   // ---- v2.5.0 季后赛独立统计（常规赛 / 季后赛分开；常规赛结束后阵容页切换显示季后赛数据）----
   poGp: number;
   poStats: SeasonStatLine;
+  // ---- v1.1.0 交易冷静期（常规赛截止日前后新签约/新交易球员需冷静期） & 荣誉记录 ----
+  tradeLockUntilDay?: number;
+  awardsHistory?: string[];
 }
 
 // 轮换档位（min=null 时按深度自动）：首发/主要轮换/边缘
@@ -146,6 +149,8 @@ export interface Team {
   style: TeamStyleId | null;
   // ---- v2.0 执教风格（铁血手腕/更衣室气氛/商业价值 三选一）----
   coachStyle: TeamStyleId | null;
+  // ---- v1.1.0 裁员死钱（占当季工资帽，新赛季开打清零）----
+  deadCap?: number;
 }
 
 // 球队风格（v2.0：style 仅 youth/star；iron/locker/brand 归 coachStyle）
@@ -194,6 +199,8 @@ export interface SeasonRecord {
   championId: number;
   mvpId?: number;
   finalsMvpId?: number;
+  mvpName?: string;
+  finalsMvpName?: string;
   year?: number; // 现实年份标签（展示用）
 }
 
@@ -284,7 +291,7 @@ export interface LeagueState {
   day: number;          // 当前已推进到的比赛日（0 = 未开始）
   totalDays: number;
   schedule: GameRef[][]; // schedule[d] = 第 d 天比赛（d: 1..totalDays）
-  scheduleIds: number[][];
+  scheduleIds?: number[][];
   teams: Team[];
   playoffRounds: PlayoffRound[];
   champion: number | null;
@@ -325,6 +332,8 @@ export interface LeagueState {
   lockedPids: number[];
   // ---- v2.5.0 休赛期交易窗口（乐透抽签后 3 天；offseasonStep=1 期间可用）----
   offseasonTradeDays: number;
+  // ---- v1.1.0 用户队休赛期到期合同待决策列表 ----
+  userExpiring?: Player[];
 }
 
 export interface GameRef {
@@ -333,8 +342,8 @@ export interface GameRef {
 }
 
 // ============ 存档 ============
-// v11：选秀权带年份/轮次（首轮+次轮，未来 3 年滚动）+ AI 主动报价 + 事件选项多效果
-export const SAVE_VERSION = 11;
+// v12：死钱(deadCap) + 交易冷静期(tradeLockUntilDay) + 荣誉履历 + 用户到期合同决策(userExpiring)
+export const SAVE_VERSION = 12;
 export interface SaveFile {
   kind: 'nba-manager-save';
   saveVersion: number;
